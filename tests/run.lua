@@ -157,7 +157,7 @@ do
     check(l.kind == "leader" and l.deck == 4 and l.position == 3601.25 and l.project == "Tour", "leader packet")
     check(clx.clx.decode(enc.control()).kind == "control", "control packet")
     check(clx.clx.decode("\x09") == nil, "join packet ignored")
-    check(clx.clx.decode("\x05" .. enc.encode(enc.map({ { "Type", "waveform" }, { "Data", enc.bin("x") } }))) == nil, "waveform fragment ignored")
+    check(clx.clx.decode("\x05" .. enc.encode(enc.map({ { "Type", "beatgrid" }, { "Data", enc.bin("x") } }))) == nil, "beat grid fragment ignored")
     check(clx.clx.decode("\x01\xff\xff") == nil, "garbage")
     check(clx.clx.decode("") == nil and clx.clx.decode(nil) == nil, "empty")
     check(clx.clx.JOIN_PACKET == "\x09", "join packet")
@@ -406,6 +406,178 @@ do
     check(clx.engine.settingsFromProperties(function(k) return k == "Timecode FPS" and "25" or nil end).timecodeFormat.code == 2, "25 fps")
 end
 
+-- ── Waveforms ─────────────────────────────────────────────────────────────
+do
+    local W, md5 = clx.waveform, clx.md5
+    check(md5.hex("") == "d41d8cd98f00b204e9800998ecf8427e" and md5.hex("abc") == "900150983cd24fb0d6963f7d28e17f72",
+        "md5 test vectors")
+    check(md5.hex(string.rep("x", 56)) == "668a72d5ba17f08e62dabcafad6db14b"
+        and md5.hex(string.rep("1234567890", 8)) == "57edf4a22be3c955ac49da2e2107b67a", "md5 across a block boundary")
+    check(W.trackHash("") == "" and W.trackHash("abc") == md5.hex("abc"), "track hash is the title's md5")
+
+    local b64 = { [""] = "", f = "Zg==", fo = "Zm8=", foo = "Zm9v", foob = "Zm9vYg==", fooba = "Zm9vYmE=", foobar = "Zm9vYmFy" }
+    local ok = true
+    for k, v in pairs(b64) do ok = ok and W.base64(k) == v end
+    check(ok, "base64 test vectors")
+    local function unbase64(t)
+        local map = {}
+        for i = 1, 64 do map[("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"):sub(i, i)] = i - 1 end
+        local out, bits, n = {}, 0, 0
+        for c in t:gmatch("[^=]") do
+            bits = (bits << 6) | map[c]; n = n + 6
+            if n >= 8 then n = n - 8; out[#out + 1] = string.char((bits >> n) & 255) end
+        end
+        return table.concat(out)
+    end
+    local blob = {}
+    for i = 1, 5000 do blob[i] = string.char((i * 7919) % 256) end
+    blob = table.concat(blob)
+    check(unbase64(W.base64(blob)) == blob and unbase64(W.base64(blob:sub(2))) == blob:sub(2), "base64 round trip")
+
+    local hash = md5.hex("My Song")
+    check(W.normalizeHash(hash:upper() .. "\0\0") == hash and W.normalizeHash("xyz") == "" and W.normalizeHash({ n = 0 }) == "",
+        "hash normalised")
+
+    -- An .rwf, its payload and its fragments.
+    local rwf = enc.rwf(1000, 2, function(p, c) return -(p % 100), p % 100 + c end, true)
+    local info = W.parseRwf(rwf)
+    check(info and info.length == 1000 and info.channels == 2 and near(info.duration, 10), "rwf header")
+    check(W.parseRwf(rwf:sub(1, 100)) == nil and W.parseRwf("short") == nil, "truncated rwf refused")
+    local payload = enc.waveformPayload(hash, rwf)
+    local frags = enc.fragments(hash, payload, 1200)
+    local p1 = clx.clx.decode(frags[1])
+    check(p1 and p1.kind == "fragment" and p1.type == "waveform" and p1.hash == hash and p1.order == 0
+        and p1.totalPackets == #frags and p1.total == #payload, "fragment decoded (array hash)")
+    check(clx.clx.decode(enc.fragments(hash, payload, 1200, { binHash = true })[2]).hash == hash, "fragment decoded (bin hash)")
+
+    local function feed(r, source, packets, order)
+        local out
+        for _, i in ipairs(order) do
+            out = r:add(source, clx.clx.decode(packets[i]), 0) or out
+        end
+        return out
+    end
+    local all, reversed = {}, {}
+    for i = 1, #frags do all[i] = i; reversed[i] = #frags + 1 - i end
+    check(feed(W.Reassembler(), "a", frags, all) == payload, "in-order reassembly")
+    check(feed(W.Reassembler(), "a", frags, reversed) == payload, "out-of-order reassembly")
+    local dup = { 1, 1, 2 }
+    for i = 2, #frags do dup[#dup + 1] = i end
+    check(feed(W.Reassembler(), "a", frags, dup) == payload, "duplicates ignored")
+    local missing = {}
+    for i = 2, #frags do missing[#missing + 1] = i end
+    check(feed(W.Reassembler(), "a", frags, missing) == nil, "incomplete transfer gives nothing")
+    local old = enc.fragments(hash, enc.waveformPayload(hash, rwf .. "x"), 1200)
+    local r = W.Reassembler()
+    r:add("a", clx.clx.decode(old[1]), 0)
+    check(feed(r, "a", frags, all) == payload and r.count == 0, "a different attempt restarts instead of splicing")
+    local legacy = enc.fragments(hash, payload, 1200, { noTotalPackets = true })
+    check(feed(W.Reassembler(), "a", legacy, reversed) == payload, "senders without TotalPackets complete on the byte total")
+    r = W.Reassembler()
+    r:add("a", clx.clx.decode(frags[1]), 0)
+    r:add("b", clx.clx.decode(frags[2]), 0)
+    check(r.count == 2, "two senders kept apart")
+    r:add("c", clx.clx.decode(frags[1]), W.TRANSFER_TIMEOUT_MS)
+    check(r.count == 1, "stale transfers expire")
+    check(W.decodePayload(payload).hash == hash and W.decodePayload(payload).data == rwf, "payload decoded")
+
+    -- The store: requests, arrival, playing, eviction.
+    local st = W.Store(true)
+    st:onMeta({ deck = 2, title = "My Song", artist = "Someone" }, "10.0.0.5")
+    local req = st:tick(100)
+    check(#req == 1 and req[1].ip == "10.0.0.5" and req[1].deck == 2 and req[1].packet == "\x03\x02",
+        "a new track asks its sender for the waveform")
+    check(#st:tick(100) == 0, "not again straight away")
+    for _ = 1, 50 do st:tick(100) end
+    check(st.decks[2].requests == 2, "asks again after 5 s")
+    for _ = 1, 400 do st:tick(100) end
+    check(st.decks[2].requests == W.MAX_REQUESTS, "gives up after a few tries")
+    st:retry()
+    check(#st:tick(100) == 1, "retry asks again")
+    for i = 1, #frags do st:onFragment("10.0.0.5", clx.clx.decode(frags[i])) end
+    check(st.waveforms[hash] ~= nil and st.received == 1, "waveform stored")
+    for _ = 1, 60 do check(#st:tick(100) == 0, "no requests once it's here") end
+    check(st:base64(hash) == W.base64(rwf), "served as base64")
+
+    local other = enc.rwf(10, 1, function() return -1, 1 end)
+    for i, f in ipairs(enc.fragments(hash, enc.waveformPayload(hash, other), 1200)) do
+        st:onFragment("10.0.0.5", clx.clx.decode(f))
+    end
+    check(st.waveforms[hash].data == rwf, "a repeat doesn't replace the waveform")
+    for i, f in ipairs(enc.fragments(hash, enc.waveformPayload(hash, other, true), 1200)) do
+        st:onFragment("10.0.0.5", clx.clx.decode(f))
+    end
+    check(st.waveforms[hash].data == other and st.waveforms[hash].base64 == nil, "Replace does")
+
+    local small = enc.rwf(4, 1, function() return -1, 1 end)
+    for i = 1, W.MAX_WAVEFORMS + 4 do
+        local h = md5.hex("track " .. i)
+        st:tick(100)
+        for _, f in ipairs(enc.fragments(h, enc.waveformPayload(h, small), 1200)) do st:onFragment("x", clx.clx.decode(f)) end
+    end
+    check(st.count == W.MAX_WAVEFORMS and st.waveforms[hash] ~= nil, "eviction keeps the deck's waveform")
+    check(st.waveforms[md5.hex("track 1")] == nil and st.waveforms[md5.hex("track " .. (W.MAX_WAVEFORMS + 4))] ~= nil,
+        "and drops the oldest others")
+
+    for i = 1, 3 do st:onDeck({ deck = 2, position = i / 60, length = 200, pitch = 1.02, ord = i }) end
+    check(st.decks[2].playing and near(st.decks[2].pitch, 1.02) and st.decks[2].length == 200, "deck playing")
+    st:onDeck({ deck = 2, position = 3 / 60, ord = 3 })
+    check(st.decks[2].playing, "a mirrored packet doesn't stop it")
+    for _ = 1, 5 do st:tick(100) end
+    check(not st.decks[2].playing, "silence stops it")
+
+    local off = W.Store(false)
+    off:onMeta({ deck = 1, title = "x" }, "10.0.0.5")
+    check(#off:tick(100) == 0, "no requests with the web view off")
+
+    -- Through the engine, as the module feeds it.
+    local P = fakePixera()
+    local e = engineFor(P, { mode = "leader" })
+    e:packet(enc.meta(1, "My Song"), "10.0.0.7")
+    check(e.waves.decks[1].source == "10.0.0.7" and e.waves.decks[1].hash == hash, "engine passes meta to the store")
+    for _, f in ipairs(frags) do e:packet(f, "10.0.0.7") end
+    check(e.waves.waveforms[hash] ~= nil, "engine passes fragments to the store")
+    check(e:status():find("waveforms: 1 received", 1, true) ~= nil, "status counts waveforms")
+
+    -- The web routes.
+    local web = clx.web
+    local page = web.page(clx.page, { version = "t", decks = { 1, 2 } })
+    check(page:find('var CONFIG = {"decks":[1,2],"version":"t"};', 1, true) ~= nil, "page carries the module's settings")
+    local status, kind, body = web.handle("GET", "/", e, page, "t")
+    check(status == 200 and kind:find("text/html", 1, true) and body == page, "/ serves the page")
+    check(select(3, web.handle("GET", "/index.html?deck=1", e, page)) == page, "query strings ignored")
+    status, kind, body = web.handle("GET", "/state", e, page, "t")
+    check(status == 200 and kind == "application/json" and body:find('"title":"My Song"', 1, true)
+        and body:find('"waveform":true', 1, true) and body:find('"hash":"' .. hash .. '"', 1, true)
+        and body:find('"version":"t"', 1, true), "/state")
+    check(select(3, web.handle("GET", "http://10.0.0.1:3651/waveform/" .. hash:upper(), e, page)) == W.base64(rwf),
+        "/waveform/<hash>")
+    check(select(3, web.handle("GET", "/waveform/" .. md5.hex("nope"), e, page)) == "", "missing waveform is empty")
+    check(web.handle("GET", "/nope", e, page) == 404 and web.handle("POST", "/state", e, page) == 405, "other requests refused")
+    check(web.json({ a = "q\"\n\1", b = { 1, 2.5, true }, c = {} }) == '{"a":"q\\"\\u000a\\u0001","b":[1,2.5,true],"c":[]}'
+        and web.json(0 / 0) == "0", "json")
+
+    -- Real waveforms, when CLX_RWF_DIR points at a cache of .rwf files.
+    local dir = os.getenv("CLX_RWF_DIR")
+    if dir then
+        local list = io.popen('ls "' .. dir .. '"/*.rwf 2>/dev/null')
+        local n, good = 0, 0
+        for path in list:lines() do
+            local f = io.open(path, "rb")
+            local data = f:read("a")
+            f:close()
+            n = n + 1
+            local h = path:match("(%x+)%.rwf$")
+            local frs = enc.fragments(h, enc.waveformPayload(h, data), 1400)
+            local s2 = W.Store(true)
+            for i = #frs, 1, -1 do s2:onFragment("ip", clx.clx.decode(frs[i])) end
+            if s2.waveforms[h] and s2.waveforms[h].data == data and unbase64(s2:base64(h)) == data then good = good + 1 end
+        end
+        list:close()
+        check(n > 0 and good == n, "every real .rwf reassembles, parses and encodes (" .. good .. "/" .. n .. ")")
+    end
+end
+
 -- ── The shipped actions, run as Pixera runs them ──────────────────────────
 local function body(name)
     local f = assert(io.open("dist/actions/" .. name .. ".lua", "rb"))
@@ -432,7 +604,8 @@ do
     local P = fakePixera()
     local tl = P.addTimeline("My Song", 30)
     local reports, timers, sockets = {}, {}, {}
-    local properties = { Mode = "Timeline per track", ["Verbose Log"] = "true", Port = "3650", ["Adapter IP"] = "Any" }
+    local properties = { Mode = "Timeline per track", ["Verbose Log"] = "true", Port = "3650", ["Adapter IP"] = "Any",
+        ["Web Port"] = "0" }
     local root = {
         Pixera = P,
         Utils = {
@@ -489,7 +662,32 @@ do
             function n:close() self.open = false end
             function n:send(msg) self.sent[#self.sent + 1] = msg end
             function n:sendTo(msg, ip, port) self.sentTo[#self.sentTo + 1] = { msg, ip, port } end
+            -- The TCP server side, as Pixera's HttpServer module uses it.
+            function n:configureTcpServer(adapter, port, recv, accept, close)
+                self.tcp, self.adapter, self.port = true, adapter, port
+            end
+            function n:setDestinationFunction(instance, name) self.destination = { instance, name } end
+            function n:getSocket(id) return { id = id } end
+            n.responses = {}
+            function n:sendOverConnection(socket, msg) self.responses[#self.responses + 1] = { socket.id, msg } end
             return n
+        end
+        return true
+    end
+    local https = {}
+    package.preload["pixcProtocolHttp"] = function()
+        _G.createPixcProtocolHttp = function()
+            local h = { instance = { parser = true } }
+            https[#https + 1] = h
+            function h:setStatusCallbacks(log) end
+            function h:configureServer() self.server = true end
+            function h:create() self.created = true end
+            function h:setHttpCallback(fn) self.callback = fn end
+            function h:getInstance() return self.instance end
+            function h:buildHttpResponse(code, kind, content, cors) return code .. " " .. kind .. "\n\n" .. content end
+            function h:clearQueue() end
+            function h:close() self.closed = true end
+            return h
         end
         return true
     end
@@ -536,6 +734,36 @@ do
     check(P.tcCalls[#P.tcCalls].fresh == 0, "1 s timer re-sends")
     module.uninit()
     check(module.engine == nil and not n3.open and P.tcCalls[#P.tcCalls].fresh == 2, "uninit stops timecode and closes")
+
+    -- The waveform web view.
+    properties.Mode = "Timeline per track"
+    properties["Web Port"] = "3651"
+    module.init()
+    local udp, webNet = sockets[#sockets - 1], sockets[#sockets]
+    local http = https[#https]
+    check(webNet.tcp and webNet.port == 3651 and webNet.adapter == "0.0.0.0" and webNet.open, "web server on the Web Port")
+    check(http.server and http.created and webNet.destination[1] == http.instance and webNet.destination[2] == "addInputData",
+        "requests go through Pixera's HTTP parser")
+    local hash = clx.md5.hex("My Song")
+    udp.recv(nil, enc.meta(1, "My Song"), "10.0.0.5")
+    timers[#timers - 1].fn()
+    local asked = {}
+    for _, m in ipairs(udp.sentTo) do if m[1] == "\x03\x01" then asked[#asked + 1] = m[2] .. ":" .. m[3] end end
+    check(asked[1] == "10.0.0.5:7000" and asked[2] == "10.0.0.5:3650", "watchdog asks the sender for deck 1's waveform")
+    local rwf = enc.rwf(500, 1, function(p) return -(p % 50), p % 50 end)
+    for _, f in ipairs(enc.fragments(hash, enc.waveformPayload(hash, rwf), 1400)) do udp.recv(nil, f, "10.0.0.5") end
+    local hdl = { getHandleInt = function() return 7 end }
+    http.callback(hdl, { method = "GET", uri = "/state" })
+    local res = webNet.responses[#webNet.responses]
+    check(res[1] == 7 and res[2]:find("^200 application/json") and res[2]:find('"waveform":true', 1, true),
+        "/state answered on the request's connection")
+    http.callback(hdl, { method = "GET", uri = "/waveform/" .. hash })
+    check(webNet.responses[#webNet.responses][2] == "200 text/plain\n\n" .. clx.waveform.base64(rwf), "/waveform answered")
+    http.callback(hdl, { method = "GET", uri = "/?deck=1" })
+    check(webNet.responses[#webNet.responses][2]:find("<canvas", 1, true) ~= nil, "/ answered with the page")
+    check(module.status():find("waveform view: http://<this machine>:3651/", 1, true) ~= nil, "status shows the address")
+    module.uninit()
+    check(not webNet.open and http.closed and module.webUrl == nil, "uninit closes the web view")
 
     -- The installer: properties, then one dynamic rebuild with the actions.
     properties = { Mode = "Leader" }

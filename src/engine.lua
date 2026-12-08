@@ -23,8 +23,12 @@
 -- position moving (Motion), and a deck that goes silent counts as stopped
 -- (watchdog). Followed timelines run on Pixera's own clock while the deck plays;
 -- the engine only re-seeks when they drift past the tolerance.
+--
+-- Alongside, `waves` (waveform.lua) keeps what the web view shows: every
+-- deck's track, position and waveform.
 
 local clx = require("clx")
+local waveform = require("waveform")
 
 local M = {}
 
@@ -54,6 +58,7 @@ M.defaults = {
     checkEvery = 6,         -- packets between drift checks (deck packets come at ~60 Hz)
     silentChecks = 4,       -- watchdog ticks (100 ms) without packets before a source counts as stopped
     verbose = false,
+    webPort = 3651,         -- the waveform web view; 0 turns it off
 }
 
 -- ── Play state from position ──────────────────────────────────────────────
@@ -313,6 +318,7 @@ function M.new(px, settings)
         packets = 0,
         ignored = 0,
     }, Engine)
+    e.waves = waveform.Store(s.webPort > 0)
     e.timecode = TimecodeOut.new(e)
     return e
 end
@@ -350,8 +356,9 @@ function Engine:liveDeck()
     return self.lastStarted
 end
 
--- Feed one UDP payload. Returns the decoded packet, or nil.
-function Engine:packet(payload)
+-- Feed one UDP payload from `source` (the sender's IP, nil when unknown).
+-- Returns the decoded packet, or nil.
+function Engine:packet(payload, source)
     local p = clx.decode(payload)
     if not p then
         self.ignored = self.ignored + 1
@@ -359,8 +366,12 @@ function Engine:packet(payload)
     end
     self.packets = self.packets + 1
     if p.kind == "deck" then
+        self.waves:onDeck(p)
         self:onDeck(p)
+    elseif p.kind == "fragment" then
+        self.waves:onFragment(source or "", p)
     elseif p.kind == "meta" then
+        self.waves:onMeta(p, source)
         self:onMeta(p)
     elseif p.kind == "leader" then
         self:onLeader(p)
@@ -637,6 +648,16 @@ function Engine:status()
     if self.show then
         lines[#lines + 1] = "following: " .. self.show.label
     end
+    local w = self.waves
+    if s.webPort > 0 then
+        local missing = {}
+        for n = 1, 6 do
+            local d = w.decks[n]
+            if d and d.hash ~= "" and not w.waveforms[d.hash] then missing[#missing + 1] = tostring(n) end
+        end
+        lines[#lines + 1] = string.format("waveforms: %d received, %d held%s", w.received, w.count,
+            #missing > 0 and (", waiting for deck " .. table.concat(missing, ", ")) or "")
+    end
     return table.concat(lines, "\n")
 end
 
@@ -682,6 +703,7 @@ function M.settingsFromProperties(get)
         followPitch = bool(get("Follow Pitch"), d.followPitch),
         onTrackChange = str(get("On Track Change"), ""):lower() == "pause" and "pause" or "stop",
         verbose = bool(get("Verbose Log"), d.verbose),
+        webPort = math.max(0, math.floor(number(get("Web Port"), d.webPort))),
     }
 end
 

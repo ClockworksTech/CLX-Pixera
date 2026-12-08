@@ -113,6 +113,51 @@ function M.leader(liveDeck, position, project)
     }))
 end
 
+-- A synthetic .rwf: `length` pixels of `channels` channels, peaks from
+-- `peak(p, c)` -> min, max, and an optional colour table.
+function M.rwf(length, channels, peak, withColors, sampleRate, samplesPerPixel)
+    local parts = { string.pack("<i4i4i4i4i4i4", 2, channels, sampleRate or 44100, samplesPerPixel or 441, 8, length) }
+    for p = 0, length - 1 do
+        for c = 0, channels - 1 do
+            local lo, hi = peak(p, c)
+            parts[#parts + 1] = string.pack("<i1i1", lo, hi)
+        end
+    end
+    if withColors then
+        parts[#parts + 1] = "CLRS" .. string.pack("<i4", length)
+        for p = 0, length - 1 do parts[#parts + 1] = string.char(p % 256, 255 - p % 256, 128) end
+    end
+    return table.concat(parts)
+end
+
+-- The waveform payload a sender transmits: msgpack {Hash, Data, Replace}.
+function M.waveformPayload(hash, rwf, replace)
+    local fields = { { "Hash", M.bin(hash) }, { "Data", M.bin(rwf) } }
+    if replace ~= nil then fields[#fields + 1] = { "Replace", replace } end
+    return encode(M.map(fields))
+end
+
+-- `payload` cut into 0x05 "waveform" fragments of `size` bytes. The envelope
+-- Hash is the track hash as an array of ints, as the Viewer and Gateway send
+-- it ([u8; 32] without serde_bytes), or bin with `binHash`.
+function M.fragments(hash, payload, size, opts)
+    opts = opts or {}
+    local out, count = {}, math.max(1, math.ceil(#payload / size))
+    local envelopeHash = {}
+    for i = 1, #hash do envelopeHash[i] = hash:byte(i) end
+    for i = 0, count - 1 do
+        local fields = {
+            { "Type", "waveform" },
+            { "Hash", opts.binHash and M.bin(hash) or M.array(envelopeHash) },
+            { "Total", #payload }, { "Order", i },
+        }
+        if not opts.noTotalPackets then fields[#fields + 1] = { "TotalPackets", count } end
+        fields[#fields + 1] = { "Data", M.bin(payload:sub(i * size + 1, (i + 1) * size)) }
+        out[#out + 1] = "\x05" .. encode(M.map(fields))
+    end
+    return out
+end
+
 function M.control()
     return "\x00" .. encode(M.map({
         { "UpfaderA", 1.0 }, { "UpfaderB", 0.0 }, { "UpfaderC", 0.0 }, { "UpfaderD", 0.0 },

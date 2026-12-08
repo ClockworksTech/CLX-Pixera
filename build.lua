@@ -6,9 +6,9 @@
 --
 --   lua build.lua
 
-local VERSION = "0.2.0"
+local VERSION = "0.3.0"
 local REPO = "https://github.com/ClockworksTech/CLX-Pixera"
-local MODULES = { "msgpack", "clx", "engine", "pixera" }
+local MODULES = { "msgpack", "md5", "waveform", "clx", "engine", "pixera", "web" }
 
 local function read(path)
     local f = assert(io.open(path, "rb"))
@@ -32,11 +32,21 @@ local parts = {
     "    return __loaded[name]\n",
     "end\n",
 }
+-- A long string that `s` can't close early.
+local function longString(s)
+    local level = 1
+    while s:find("]" .. string.rep("=", level) .. "]", 1, true) do level = level + 1 end
+    return "[" .. string.rep("=", level) .. "[\n" .. s .. "]" .. string.rep("=", level) .. "]"
+end
+
 for _, name in ipairs(MODULES) do
     parts[#parts + 1] = "__modules[\"" .. name .. "\"] = function()\n" .. read("src/" .. name .. ".lua") .. "end\n"
 end
+-- The web view's page, filled in by web.page().
+parts[#parts + 1] = "__modules[\"page\"] = function() return " .. longString(read("src/page.html")) .. " end\n"
 parts[#parts + 1] = "return { version = \"" .. VERSION .. "\", msgpack = require(\"msgpack\"), clx = require(\"clx\"),\n"
-parts[#parts + 1] = "    engine = require(\"engine\"), pixera = require(\"pixera\") }\n"
+parts[#parts + 1] = "    engine = require(\"engine\"), pixera = require(\"pixera\"), waveform = require(\"waveform\"),\n"
+parts[#parts + 1] = "    md5 = require(\"md5\"), web = require(\"web\"), page = require(\"page\") }\n"
 local bundle = table.concat(parts)
 assert(load(bundle, "bundle"))
 os.execute("mkdir -p dist/actions")
@@ -111,6 +121,7 @@ local PROPERTIES = {
     { "Port", "3650", "number" },
     { "Adapter IP", "Any", "string", "Utils.Network.getLocalAdapterEntries" },
     { "Multicast", "true", "bool" },
+    { "Web Port", "3651", "number" },
     { "Verbose Log", "false", "bool" },
 }
 
@@ -173,7 +184,8 @@ for _, p in ipairs(PROPERTIES) do
 end
 for _, p in ipairs({
     { "Description", "Drives Pixera timelines from Clockworks CLX: follow the Viewer's leader show time through "
-        .. "Pixera's timecode input, a timeline per track, or a cue per track. Set Mode, then run init.", "string" },
+        .. "Pixera's timecode input, a timeline per track, or a cue per track. Set Mode, then run init. "
+        .. "Shows each deck's waveform at http://<this machine>:<Web Port>/ for an IFrame element.", "string" },
     { "Help", REPO, "url" },
     { "Author", "Clockworks", "string" },
     { "Version", VERSION, "string" },

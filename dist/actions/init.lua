@@ -1,6 +1,7 @@
 -- init: start receiving CLX with the module's current properties.
 -- Opens the CLX port itself (no Udp module needed), joins the CLX multicast
--- group, and starts the watchdog and timecode timers.
+-- group, starts the watchdog and timecode timers, and serves the waveform
+-- web view on the Web Port.
 if self.lockInit then
     return
 end
@@ -18,7 +19,7 @@ local root = pixc.getRoot()
 local api = Pixera or root.Pixera
 
 self.clx = (function()
--- CLX for Pixera 0.2.0 (built from src/ by build.lua; don't edit)
+-- CLX for Pixera 0.3.0 (built from src/ by build.lua; don't edit)
 local __modules, __loaded = {}, {}
 local function require(name)
     if __loaded[name] == nil then __loaded[name] = __modules[name]() end
@@ -190,12 +191,463 @@ end
 
 return M
 end
-__modules["clx"] = function()
--- CLX packet decoding: the first byte says what the packet is, the rest is a
--- MessagePack map. Only what driving timelines needs is decoded; everything
--- else (waveforms, beat grids, cues, events) is recognised and skipped.
+__modules["md5"] = function()
+-- MD5 (RFC 1321) in Lua 5.3 integer arithmetic. CLX names a track's
+-- waveform by the lowercase hex MD5 of its title.
+
+local M = {}
+
+local K = {
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+}
+local S = {
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+}
+local MASK = 0xffffffff
+
+local function rotl(x, n)
+    return ((x << n) | (x >> (32 - n))) & MASK
+end
+
+function M.hex(input)
+    local size = #input
+    -- Padding: 0x80, zeros to 56 mod 64, then the bit length (little-endian).
+    local msg = input .. "\x80" .. string.rep("\0", (55 - size) % 64) .. string.pack("<I8", size * 8)
+    local a0, b0, c0, d0 = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476
+    local m = {}
+    for block = 1, #msg, 64 do
+        for i = 0, 15 do
+            m[i] = string.unpack("<I4", msg, block + i * 4)
+        end
+        local A, B, C, D = a0, b0, c0, d0
+        for i = 0, 63 do
+            local f, g
+            if i < 16 then
+                f = (B & C) | (~B & D); g = i
+            elseif i < 32 then
+                f = (D & B) | (~D & C); g = (5 * i + 1) % 16
+            elseif i < 48 then
+                f = B ~ C ~ D; g = (3 * i + 5) % 16
+            else
+                f = C ~ (B | (~D & MASK)); g = (7 * i) % 16
+            end
+            f = f & MASK
+            local nextB = (B + rotl((A + f + K[i + 1] + m[g]) & MASK, S[i + 1])) & MASK
+            A, D, C, B = D, C, B, nextB
+        end
+        a0 = (a0 + A) & MASK
+        b0 = (b0 + B) & MASK
+        c0 = (c0 + C) & MASK
+        d0 = (d0 + D) & MASK
+    end
+    local out = string.pack("<I4I4I4I4", a0, b0, c0, d0)
+    return (out:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+
+return M
+end
+__modules["waveform"] = function()
+-- Track waveforms for the web view: asking senders for them, rebuilding them
+-- from 0x05 fragments, and checking the .rwf they carry. Ported from CLX-TD's
+-- clx_waveform.cpp and clx_receiver.cpp, which follow the rules the Viewer
+-- settled on.
+--
+-- A deck's Meta names its track; the track hash is the hex MD5 of the title.
+-- Waveforms aren't broadcast: a receiver asks with [0x03, deck] sent to the
+-- sender's port 7000, and the sender replies by unicast to the asker's CLX
+-- port with a "waveform" transfer: fragments whose Data, joined in Order, is a
+-- msgpack {Hash, Data = the .rwf file, Replace}.
+--
+-- Time here is a millisecond counter the module advances from its 100 ms
+-- timer (Store:tick), so nothing depends on a Lua clock Pixera may not have.
 
 local msgpack = require("msgpack")
+local md5 = require("md5")
+
+local M = {}
+
+M.REQUEST = 0x03
+M.REQUEST_PORT = 7000
+M.MAX_REQUESTS = 5            -- per track, if the sender doesn't answer
+M.REQUEST_INTERVAL_MS = 5000
+M.MAX_WAVEFORMS = 16          -- kept in memory; those on a deck always stay
+M.TRANSFER_TIMEOUT_MS = 30000
+M.MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
+M.MAX_TRANSFERS = 32
+M.MAX_DECKS = 6
+
+-- ── Bytes ─────────────────────────────────────────────────────────────────
+
+local function hex(s)
+    return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+
+-- msgpack bin or str (a Lua string), or an array of small ints (how serde
+-- writes [u8; 32] without serde_bytes: the Viewer's envelope Hash). nil for
+-- anything else.
+function M.bytes(v)
+    if type(v) == "string" then
+        return v
+    end
+    if type(v) == "table" then
+        local n = v.n or #v
+        local out = {}
+        for i = 1, n do
+            local b = v[i]
+            if math.type(b) ~= "integer" or b < 0 or b > 255 then return nil end
+            out[i] = string.char(b)
+        end
+        return table.concat(out)
+    end
+    return nil
+end
+
+function M.trackHash(title)
+    if title == nil or title == "" then return "" end
+    return md5.hex(title)
+end
+
+-- A Hash field as a track hash: 32 ASCII hex characters, lowercased. Trailing
+-- NULs or spaces are tolerated. "" for anything else.
+function M.normalizeHash(s)
+    s = M.bytes(s)
+    if s == nil then return "" end
+    s = s:gsub("[\0 ]+$", "")
+    if #s ~= 32 or s:find("[^0-9a-fA-F]") then return "" end
+    return s:lower()
+end
+
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local B64CHARS = {}
+for i = 1, 64 do B64CHARS[i - 1] = B64:sub(i, i) end
+
+function M.base64(s)
+    local out, n = {}, 0
+    local len = #s
+    local whole = len - len % 3
+    local CHUNK = 3 * 256
+    for start = 1, whole, CHUNK do
+        local stop = math.min(start + CHUNK - 1, whole)
+        local b = { s:byte(start, stop) }
+        local parts = {}
+        for i = 1, #b, 3 do
+            local v = (b[i] << 16) | (b[i + 1] << 8) | b[i + 2]
+            parts[#parts + 1] = B64CHARS[v >> 18] .. B64CHARS[(v >> 12) & 63] .. B64CHARS[(v >> 6) & 63] .. B64CHARS[v & 63]
+        end
+        n = n + 1
+        out[n] = table.concat(parts)
+    end
+    local rest = len - whole
+    if rest == 1 then
+        local v = s:byte(len) << 16
+        out[n + 1] = B64CHARS[v >> 18] .. B64CHARS[(v >> 12) & 63] .. "=="
+    elseif rest == 2 then
+        local v = (s:byte(len - 1) << 16) | (s:byte(len) << 8)
+        out[n + 1] = B64CHARS[v >> 18] .. B64CHARS[(v >> 12) & 63] .. B64CHARS[(v >> 6) & 63] .. "="
+    end
+    return table.concat(out)
+end
+
+-- ── Reassembly ────────────────────────────────────────────────────────────
+
+-- Rebuilds payloads from fragments that may arrive out of order, repeated or
+-- not at all. A fragment is { type, hash (bytes), total, order, totalPackets,
+-- data } as clx.decode returns it.
+local Reassembler = {}
+Reassembler.__index = Reassembler
+
+function M.Reassembler()
+    return setmetatable({ transfers = {}, count = 0 }, Reassembler)
+end
+
+local function restart(t, total, expected, now)
+    t.total = total
+    t.expected = expected
+    t.received = 0
+    t.maxOrder = 0
+    t.startedAt = now
+    t.parts = {}
+    t.partCount = 0
+end
+
+function Reassembler:drop(key)
+    if self.transfers[key] then
+        self.transfers[key] = nil
+        self.count = self.count - 1
+    end
+end
+
+function Reassembler:expire(now)
+    for key, t in pairs(self.transfers) do
+        if now - t.startedAt >= M.TRANSFER_TIMEOUT_MS then
+            self:drop(key)
+        end
+    end
+end
+
+-- Returns the whole payload once the last missing fragment arrives.
+-- `source` (the sender's address) keeps two senders apart.
+function Reassembler:add(source, f, now)
+    self:expire(now)
+    if f.total > M.MAX_PAYLOAD_BYTES then return nil end
+    if f.totalPackets ~= 0 and f.order >= f.totalPackets then return nil end
+
+    -- Keyed on the hex form: senders disagree on what the envelope Hash holds.
+    local key = tostring(source) .. "/" .. f.type .. "/" .. hex(f.hash or "")
+    local t = self.transfers[key]
+    if t == nil then
+        if self.count >= M.MAX_TRANSFERS then
+            local oldest
+            for k, other in pairs(self.transfers) do
+                if oldest == nil or other.startedAt < self.transfers[oldest].startedAt then oldest = k end
+            end
+            self:drop(oldest)
+        end
+        t = {}
+        restart(t, f.total, f.totalPackets, now)
+        self.transfers[key] = t
+        self.count = self.count + 1
+    end
+
+    -- A retry after packet loss, or a Replace for the same hash, can land on
+    -- what an earlier attempt left. Splicing the two would corrupt the
+    -- payload, so anything that doesn't match starts over.
+    local sameShape = f.total == t.total and (f.totalPackets == 0 or t.expected == 0 or f.totalPackets == t.expected)
+    local stored = t.parts[f.order]
+    if not sameShape or (stored ~= nil and stored ~= f.data) then
+        restart(t, f.total, f.totalPackets, now)
+    end
+    if t.expected == 0 then t.expected = f.totalPackets end
+
+    if t.parts[f.order] == nil then
+        t.parts[f.order] = f.data
+        t.partCount = t.partCount + 1
+        t.received = t.received + #f.data
+        if f.order > t.maxOrder then t.maxOrder = f.order end
+        if t.received > M.MAX_PAYLOAD_BYTES then
+            self:drop(key)
+            return nil
+        end
+    end
+
+    local complete
+    if t.expected ~= 0 then
+        complete = t.partCount == t.expected
+    else
+        complete = t.received == t.total and t.partCount == t.maxOrder + 1
+    end
+    if not complete then return nil end
+
+    local out = {}
+    for i = 0, t.maxOrder do out[i + 1] = t.parts[i] end
+    self:drop(key)
+    return table.concat(out)
+end
+
+-- ── .rwf ──────────────────────────────────────────────────────────────────
+
+-- The reassembled payload: { hash, data = the .rwf, replace } or nil.
+function M.decodePayload(payload)
+    local p = msgpack.decode(payload, 1)
+    if type(p) ~= "table" then return nil end
+    local hash = M.normalizeHash(p.Hash)
+    local data = M.bytes(p.Data)
+    if hash == "" or data == nil then return nil end
+    return { hash = hash, data = data, replace = p.Replace == true }
+end
+
+-- Checks an .rwf (little-endian int32 version, channels, sampleRate,
+-- samplesPerPixel, bits, length; then int8 min/max peaks per channel per
+-- pixel; then optionally "CLRS", int32 count, rgb bytes). Returns its header
+-- fields, or nil and why. The browser draws it; Lua only vouches for it.
+function M.parseRwf(data)
+    if #data < 24 then return nil, "short" end
+    local version, channels, sampleRate, samplesPerPixel, bits, length = string.unpack("<i4i4i4i4i4i4", data)
+    if length <= 0 or length > 256 * 1024 * 1024 then return nil, "length" end
+    if channels <= 0 or channels > 64 then return nil, "channels" end
+    if bits ~= 8 then return nil, "bits" end
+    if sampleRate <= 0 or samplesPerPixel <= 0 then return nil, "rate" end
+    if length * channels * 2 > #data - 24 then return nil, "truncated" end
+    return {
+        version = version,
+        channels = channels,
+        sampleRate = sampleRate,
+        samplesPerPixel = samplesPerPixel,
+        length = length,
+        duration = length * samplesPerPixel / sampleRate,
+    }
+end
+
+-- ── Store ─────────────────────────────────────────────────────────────────
+
+-- What the web view shows: every deck's track, position and waveform, for
+-- decks 1-6 whatever the module's Decks property says.
+local Store = {}
+Store.__index = Store
+
+function M.Store(enabled)
+    return setmetatable({
+        enabled = enabled ~= false, -- false: track decks but never ask for waveforms
+        now = 0,
+        decks = {},
+        waveforms = {},  -- hash -> { hash, data, info, base64, at }
+        count = 0,
+        reassembler = M.Reassembler(),
+        received = 0,
+        rejected = 0,
+    }, Store)
+end
+
+function Store:deck(n)
+    local d = self.decks[n]
+    if d == nil then
+        d = { title = "", artist = "", hash = "", position = 0, length = 0, pitch = 1, playing = false,
+            advances = 0, stalls = 0, last = nil, ord = nil, heardAt = -1, source = nil, requests = 0,
+            nextRequest = 0 }
+        self.decks[n] = d
+    end
+    return d
+end
+
+function Store:onMeta(p, source)
+    if p.deck < 1 or p.deck > M.MAX_DECKS then return end
+    local d = self:deck(p.deck)
+    if source ~= nil then d.source = source end
+    d.title = p.title
+    d.artist = p.artist or ""
+    local hash = M.trackHash(p.title)
+    if hash ~= d.hash then
+        d.hash = hash
+        d.requests = 0
+        d.nextRequest = self.now
+    end
+end
+
+-- Playing is inferred as in the engine: two forward steps start it, 8 packets
+-- without one (or half a second of silence, in tick) stop it.
+function Store:onDeck(p)
+    if p.deck < 1 or p.deck > M.MAX_DECKS then return end
+    local d = self:deck(p.deck)
+    if p.ord ~= nil and p.ord == d.ord then return end
+    d.ord = p.ord
+    d.heardAt = self.now
+    if d.last ~= nil then
+        if p.position > d.last + 1e-6 then
+            d.stalls = 0
+            d.advances = d.advances + 1
+            if d.advances >= 2 then d.playing = true end
+        elseif p.position < d.last - 1e-6 then
+            d.advances = 0
+        else
+            d.stalls = d.stalls + 1
+            if d.stalls >= 8 then
+                d.playing = false
+                d.advances = 0
+            end
+        end
+    end
+    d.last = p.position
+    d.position = p.position
+    d.length = p.length or 0
+    d.pitch = type(p.pitch) == "number" and p.pitch or 1
+end
+
+function Store:onFragment(source, f)
+    if f.type ~= "waveform" then return end
+    local payload = self.reassembler:add(source, f, self.now)
+    if payload == nil then return end
+    local w = M.decodePayload(payload)
+    if w == nil then
+        self.rejected = self.rejected + 1
+        return
+    end
+    -- A later or duplicate transmission doesn't replace a waveform we have,
+    -- unless the sender says it does.
+    if self.waveforms[w.hash] and not w.replace then return end
+    local info = M.parseRwf(w.data)
+    if info == nil then
+        self.rejected = self.rejected + 1
+        return
+    end
+    if self.waveforms[w.hash] == nil then self.count = self.count + 1 end
+    self.received = self.received + 1
+    self.waveforms[w.hash] = { hash = w.hash, data = w.data, info = info, at = self.now }
+    self:evict(w.hash)
+end
+
+-- Keeps the waveforms on a deck; forgets the oldest others past the limit.
+function Store:evict(keep)
+    while self.count > M.MAX_WAVEFORMS do
+        local onDeck = {}
+        for _, d in pairs(self.decks) do onDeck[d.hash] = true end
+        local oldest
+        for hash, w in pairs(self.waveforms) do
+            if hash ~= keep and not onDeck[hash] and (oldest == nil or w.at < self.waveforms[oldest].at) then
+                oldest = hash
+            end
+        end
+        if oldest == nil then return end
+        self.waveforms[oldest] = nil
+        self.count = self.count - 1
+    end
+end
+
+-- The waveform as base64 text (computed once), or nil.
+function Store:base64(hash)
+    local w = self.waveforms[hash]
+    if w == nil then return nil end
+    if w.base64 == nil then w.base64 = M.base64(w.data) end
+    return w.base64
+end
+
+-- Advance the clock. Returns the waveform requests to send now, as a list of
+-- { ip, deck, packet }.
+function Store:tick(ms)
+    self.now = self.now + (ms or 100)
+    self.reassembler:expire(self.now)
+    local out = {}
+    for n, d in pairs(self.decks) do
+        if d.playing and d.heardAt >= 0 and self.now - d.heardAt >= 500 then
+            d.playing = false
+            d.advances = 0
+        end
+        if self.enabled and d.hash ~= "" and d.source ~= nil and self.waveforms[d.hash] == nil
+            and d.requests < M.MAX_REQUESTS and self.now >= d.nextRequest then
+            d.requests = d.requests + 1
+            d.nextRequest = self.now + M.REQUEST_INTERVAL_MS
+            out[#out + 1] = { ip = d.source, deck = n, packet = string.char(M.REQUEST, n) }
+        end
+    end
+    return out
+end
+
+-- Ask again for every deck's waveform that is still missing.
+function Store:retry()
+    for _, d in pairs(self.decks) do
+        d.requests = 0
+        d.nextRequest = self.now
+    end
+end
+
+return M
+end
+__modules["clx"] = function()
+-- CLX packet decoding: the first byte says what the packet is, the rest is a
+-- MessagePack map. Only what driving timelines and the waveform view need is
+-- decoded; everything else (beat grids, cues, events) is recognised and skipped.
+
+local msgpack = require("msgpack")
+local waveform = require("waveform")
 
 local M = {}
 
@@ -205,6 +657,8 @@ M.META = 0x02
 M.EVENT = 0x04
 M.DATA = 0x05
 M.JOIN = 0x09
+
+M.WAVEFORM = "waveform"
 
 -- Senders with multicast on mirror every packet here; the Viewer sends its
 -- leader packets only here.
@@ -223,7 +677,8 @@ local function text(v)
 end
 
 -- Decodes one UDP payload. Returns a table with a `kind` field
--- ("deck", "meta", "leader", "control") or nil, reason for anything not used.
+-- ("deck", "meta", "leader", "control", "fragment") or nil, reason for
+-- anything not used.
 function M.decode(payload)
     if type(payload) ~= "string" or #payload < 2 then
         return nil, "empty"
@@ -256,12 +711,27 @@ function M.decode(payload)
         return { kind = "control", appState = text(p.AppState) }
     elseif kind == M.DATA then
         -- A ClxDataPacket envelope. Leader packets are one fragment whose Data
-        -- is the msgpack ClxLeaderDataPacket; anything else (waveforms, beat
-        -- grids, cues) is fragmented binary this module doesn't use.
+        -- is the msgpack ClxLeaderDataPacket. Waveforms come as fragments the
+        -- waveform store rebuilds; beat grids and cues aren't used.
         local p, err = msgpack.decode(payload, 2)
         if type(p) ~= "table" then return nil, err or "data: not a map" end
-        if p.Type ~= "leader" or type(p.Data) ~= "string" then
+        if type(p.Type) ~= "string" or type(p.Data) ~= "string" then
             return nil, "data: " .. tostring(p.Type)
+        end
+        if p.Type == M.WAVEFORM then
+            -- One fragment of a waveform transfer (see waveform.lua).
+            return {
+                kind = "fragment",
+                type = p.Type,
+                hash = waveform.bytes(p.Hash) or "",
+                total = math.tointeger(p.Total) or 0,
+                order = math.tointeger(p.Order) or 0,
+                totalPackets = math.tointeger(p.TotalPackets) or 0,
+                data = p.Data,
+            }
+        end
+        if p.Type ~= "leader" then
+            return nil, "data: " .. p.Type
         end
         local l, lerr = msgpack.decode(p.Data, 1)
         if type(l) ~= "table" then return nil, lerr or "leader: not a map" end
@@ -303,8 +773,12 @@ __modules["engine"] = function()
 -- position moving (Motion), and a deck that goes silent counts as stopped
 -- (watchdog). Followed timelines run on Pixera's own clock while the deck plays;
 -- the engine only re-seeks when they drift past the tolerance.
+--
+-- Alongside, `waves` (waveform.lua) keeps what the web view shows: every
+-- deck's track, position and waveform.
 
 local clx = require("clx")
+local waveform = require("waveform")
 
 local M = {}
 
@@ -334,6 +808,7 @@ M.defaults = {
     checkEvery = 6,         -- packets between drift checks (deck packets come at ~60 Hz)
     silentChecks = 4,       -- watchdog ticks (100 ms) without packets before a source counts as stopped
     verbose = false,
+    webPort = 3651,         -- the waveform web view; 0 turns it off
 }
 
 -- ── Play state from position ──────────────────────────────────────────────
@@ -593,6 +1068,7 @@ function M.new(px, settings)
         packets = 0,
         ignored = 0,
     }, Engine)
+    e.waves = waveform.Store(s.webPort > 0)
     e.timecode = TimecodeOut.new(e)
     return e
 end
@@ -630,8 +1106,9 @@ function Engine:liveDeck()
     return self.lastStarted
 end
 
--- Feed one UDP payload. Returns the decoded packet, or nil.
-function Engine:packet(payload)
+-- Feed one UDP payload from `source` (the sender's IP, nil when unknown).
+-- Returns the decoded packet, or nil.
+function Engine:packet(payload, source)
     local p = clx.decode(payload)
     if not p then
         self.ignored = self.ignored + 1
@@ -639,8 +1116,12 @@ function Engine:packet(payload)
     end
     self.packets = self.packets + 1
     if p.kind == "deck" then
+        self.waves:onDeck(p)
         self:onDeck(p)
+    elseif p.kind == "fragment" then
+        self.waves:onFragment(source or "", p)
     elseif p.kind == "meta" then
+        self.waves:onMeta(p, source)
         self:onMeta(p)
     elseif p.kind == "leader" then
         self:onLeader(p)
@@ -917,6 +1398,16 @@ function Engine:status()
     if self.show then
         lines[#lines + 1] = "following: " .. self.show.label
     end
+    local w = self.waves
+    if s.webPort > 0 then
+        local missing = {}
+        for n = 1, 6 do
+            local d = w.decks[n]
+            if d and d.hash ~= "" and not w.waveforms[d.hash] then missing[#missing + 1] = tostring(n) end
+        end
+        lines[#lines + 1] = string.format("waveforms: %d received, %d held%s", w.received, w.count,
+            #missing > 0 and (", waiting for deck " .. table.concat(missing, ", ")) or "")
+    end
     return table.concat(lines, "\n")
 end
 
@@ -962,6 +1453,7 @@ function M.settingsFromProperties(get)
         followPitch = bool(get("Follow Pitch"), d.followPitch),
         onTrackChange = str(get("On Track Change"), ""):lower() == "pause" and "pause" or "stop",
         verbose = bool(get("Verbose Log"), d.verbose),
+        webPort = math.max(0, math.floor(number(get("Web Port"), d.webPort))),
     }
 end
 
@@ -1070,8 +1562,552 @@ end
 
 return M
 end
-return { version = "0.2.0", msgpack = require("msgpack"), clx = require("clx"),
-    engine = require("engine"), pixera = require("pixera") }
+__modules["web"] = function()
+-- The waveform web view: the module answers HTTP itself, from Pixera's own
+-- HTTP server helper (see actions/init.lua), so an IFrame element in a Pixera
+-- UI, or any browser, can show it.
+--
+--   /                  the page (page.html, with the module's settings filled in)
+--   /state             every deck's track, position and playing state, as JSON
+--   /waveform/<hash>   a track's .rwf as base64 text; empty until it arrives
+--
+-- The page polls /state about ten times a second and moves the playhead
+-- smoothly in between, so Pixera only answers small requests.
+
+local M = {}
+
+local function escape(s)
+    return (s:gsub('[%c"\\]', function(c)
+        if c == '"' then return '\\"' end
+        if c == "\\" then return "\\\\" end
+        return string.format("\\u%04x", c:byte())
+    end))
+end
+
+-- JSON for the values /state sends: tables with string keys or a list,
+-- strings, finite numbers, booleans.
+function M.json(v)
+    local t = type(v)
+    if t == "string" then
+        return '"' .. escape(v) .. '"'
+    elseif t == "number" then
+        if v ~= v or v == math.huge or v == -math.huge then return "0" end
+        if math.type(v) == "integer" then return tostring(v) end
+        return (string.format("%.4f", v):gsub("%.?0+$", ""))
+    elseif t == "boolean" then
+        return tostring(v)
+    elseif t == "table" then
+        local out = {}
+        if v[1] ~= nil or next(v) == nil then
+            for i, x in ipairs(v) do out[i] = M.json(x) end
+            return "[" .. table.concat(out, ",") .. "]"
+        end
+        local keys = {}
+        for k in pairs(v) do keys[#keys + 1] = k end
+        table.sort(keys)
+        for i, k in ipairs(keys) do out[i] = '"' .. escape(k) .. '":' .. M.json(v[k]) end
+        return "{" .. table.concat(out, ",") .. "}"
+    end
+    return "null"
+end
+
+function M.state(engine, version)
+    local w = engine.waves
+    local decks = {}
+    for n = 1, 6 do
+        local d = w.decks[n]
+        if d then
+            decks[#decks + 1] = {
+                deck = n,
+                title = d.title,
+                artist = d.artist,
+                hash = d.hash,
+                position = d.position,
+                length = d.length,
+                pitch = d.pitch,
+                playing = d.playing,
+                waveform = d.hash ~= "" and w.waveforms[d.hash] ~= nil,
+            }
+        end
+    end
+    return { version = version, live = engine:liveDeck() or 0, decks = decks }
+end
+
+-- The page with the module's settings in it.
+function M.page(template, config)
+    return (template:gsub("/%*@CONFIG@%*/", function() return M.json(config) end))
+end
+
+-- Answers one request. Returns status, content type, body.
+function M.handle(method, uri, engine, page, version)
+    local path = tostring(uri or "/"):gsub("^%a+://[^/]*", ""):match("^[^?#]*")
+    if path == "" then path = "/" end
+    if method ~= nil and method ~= "GET" and method ~= "HEAD" then
+        return 405, "text/plain", "GET only"
+    end
+    if path == "/" or path == "/index.html" then
+        return 200, "text/html; charset=utf-8", page
+    elseif path == "/state" then
+        return 200, "application/json", M.json(M.state(engine, version))
+    end
+    local hash = path:match("^/waveform/(%x+)$")
+    if hash then
+        -- Empty until the waveform arrives: the page asks again.
+        return 200, "text/plain", engine.waves:base64(hash:lower()) or ""
+    end
+    return 404, "text/plain", "not found"
+end
+
+return M
+end
+__modules["page"] = function() return [=[
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CLX waveforms</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: #e8e8e8;
+    font: 13px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif; user-select: none; }
+  #lanes { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 4px; padding: 4px;
+    box-sizing: border-box; }
+  .lane { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; background: rgba(255,255,255,0.04);
+    border-radius: 4px; overflow: hidden; }
+  .head { flex: none; display: flex; align-items: baseline; gap: 8px; padding: 3px 8px; white-space: nowrap; }
+  .num { font-weight: 700; color: #fff; min-width: 1em; }
+  .live { display: none; font-size: 10px; font-weight: 700; padding: 0 5px; border-radius: 3px;
+    background: #e0313b; color: #fff; }
+  .lane.is-live .live { display: inline-block; }
+  .title { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; color: #ddd; }
+  .time { font-variant-numeric: tabular-nums; color: #aaa; }
+  .wave { flex: 1 1 0; min-height: 0; position: relative; cursor: grab; touch-action: none; }
+  .wave.dragging { cursor: grabbing; }
+  .mini { flex: none; height: 18%; max-height: 28px; min-height: 10px; position: relative; display: none; }
+  body.zoomed .mini { display: block; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .note { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #888; pointer-events: none; }
+  #bar { position: absolute; bottom: 8px; right: 10px; display: flex; gap: 4px; z-index: 2; opacity: 0.55; }
+  #bar:hover { opacity: 1; }
+  #bar button { font: inherit; color: #eee; background: rgba(40,40,40,0.9); border: 1px solid #555;
+    border-radius: 4px; padding: 1px 8px; cursor: pointer; }
+  #zoomLabel { min-width: 3.5em; }
+  #banner { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); color: #999; display: none; }
+  body.hide-head .head, body.hide-bar #bar { display: none; }
+</style>
+</head>
+<body>
+<div id="lanes"></div>
+<div id="bar">
+  <button id="out" title="Zoom out (-)">&minus;</button>
+  <button id="zoomLabel" title="Whole track (0)">Fit</button>
+  <button id="in" title="Zoom in (+)">+</button>
+</div>
+<div id="banner"></div>
+<script>
+"use strict";
+// CLX for Pixera's waveform view. Served by the module itself; see web.lua.
+var CONFIG = /*@CONFIG@*/;
+
+// ── Waveform data (no DOM: tests/page.js runs this part in node) ─────────
+var CLXWave = (function () {
+  // Parses an .rwf (base64): int32 version, channels, sampleRate,
+  // samplesPerPixel, bits, length; int8 min/max per channel per pixel;
+  // optional "CLRS", int32 count, rgb bytes. Returns null when it isn't one.
+  function parseRwf(bytes) {
+    if (bytes.length < 24) return null;
+    var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    var channels = view.getInt32(4, true), sampleRate = view.getInt32(8, true);
+    var samplesPerPixel = view.getInt32(12, true), bits = view.getInt32(16, true), length = view.getInt32(20, true);
+    if (length <= 0 || channels <= 0 || channels > 64 || bits !== 8 || sampleRate <= 0 || samplesPerPixel <= 0) return null;
+    if (24 + length * channels * 2 > bytes.length) return null;
+    var peaks = new Int8Array(bytes.buffer, bytes.byteOffset + 24, length * channels * 2);
+    var min = new Int8Array(length), max = new Int8Array(length);
+    for (var p = 0; p < length; p++) {
+      var lo = 127, hi = -128;
+      for (var c = 0; c < channels; c++) {
+        var i = (p * channels + c) * 2;
+        if (peaks[i] < lo) lo = peaks[i];
+        if (peaks[i + 1] > hi) hi = peaks[i + 1];
+      }
+      min[p] = lo; max[p] = hi;
+    }
+    var colors = null, marker = 24 + length * channels * 2;
+    if (bytes.length >= marker + 8 && bytes[marker] === 67 && bytes[marker + 1] === 76 &&
+        bytes[marker + 2] === 82 && bytes[marker + 3] === 83) {
+      var count = Math.min(view.getInt32(marker + 4, true), length);
+      if (count > 0 && marker + 8 + count * 3 <= bytes.length) {
+        colors = new Uint8Array(length * 3);
+        colors.set(bytes.subarray(marker + 8, marker + 8 + count * 3));
+      }
+    }
+    return { length: length, rate: sampleRate / samplesPerPixel, duration: length * samplesPerPixel / sampleRate,
+      levels: pyramid(min, max, colors) };
+  }
+
+  function fromBase64(text) {
+    var s = atob(text), bytes = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
+    return parseRwf(bytes);
+  }
+
+  // Level k merges 2^k waveform pixels, so drawing any zoom reads about one
+  // entry per screen column.
+  function pyramid(min, max, colors) {
+    var levels = [{ min: min, max: max, rgb: colors }];
+    while (levels[levels.length - 1].min.length > 1) {
+      var a = levels[levels.length - 1], n = Math.ceil(a.min.length / 2);
+      var b = { min: new Int8Array(n), max: new Int8Array(n), rgb: a.rgb ? new Uint8Array(n * 3) : null };
+      for (var i = 0; i < n; i++) {
+        var j = i * 2, k = Math.min(j + 1, a.min.length - 1);
+        b.min[i] = Math.min(a.min[j], a.min[k]);
+        b.max[i] = Math.max(a.max[j], a.max[k]);
+        if (b.rgb) for (var c = 0; c < 3; c++) b.rgb[i * 3 + c] = (a.rgb[j * 3 + c] + a.rgb[k * 3 + c]) >> 1;
+      }
+      levels.push(b);
+    }
+    return levels;
+  }
+
+  // The columns for `width` screen columns showing waveform pixels
+  // [start, start + span): per column the min, max (-128..127) and colour,
+  // or null where the view is past either end of the track. Each column
+  // reads every level entry it touches, from a level whose entries are at
+  // most half a column wide, so no peak is ever skipped.
+  function columns(wave, start, span, width) {
+    var perColumn = span / width;
+    var level = Math.max(0, Math.min(wave.levels.length - 1, Math.floor(Math.log2(Math.max(perColumn / 2, 1)))));
+    var L = wave.levels[level], scale = 1 << level, n = L.min.length, out = new Array(width);
+    for (var x = 0; x < width; x++) {
+      var a = Math.floor((start + x * perColumn) / scale), b = Math.ceil((start + (x + 1) * perColumn) / scale);
+      if (b <= a) b = a + 1;
+      if (b <= 0 || a >= n) { out[x] = null; continue; }
+      a = Math.max(a, 0); b = Math.min(b, n);
+      var lo = 127, hi = -128, r = 0, g = 0, bl = 0;
+      for (var i = a; i < b; i++) {
+        if (L.min[i] < lo) lo = L.min[i];
+        if (L.max[i] > hi) hi = L.max[i];
+        if (L.rgb) { r += L.rgb[i * 3]; g += L.rgb[i * 3 + 1]; bl += L.rgb[i * 3 + 2]; }
+      }
+      var count = b - a;
+      out[x] = { min: lo, max: hi, rgb: L.rgb ? [r / count | 0, g / count | 0, bl / count | 0] : null };
+    }
+    return out;
+  }
+
+  // Which waveform pixels a lane shows: the whole track at zoom 1; zoomed,
+  // a window that keeps the playhead at `anchor` (0..1 across the view), or
+  // the window the user dragged to.
+  function window_(length, zoom, playheadPx, anchor, panCenter) {
+    if (zoom <= 1) return { start: 0, span: length };
+    var span = length / zoom;
+    var center = panCenter != null ? panCenter : playheadPx + (0.5 - anchor) * span;
+    return { start: center - span / 2, span: span };
+  }
+
+  // The playhead between polls: last reported position, run on at the
+  // reported pitch while playing, for at most a second.
+  function extrapolate(deck, receivedAt, now) {
+    if (!deck.playing) return deck.position;
+    var dt = Math.min(Math.max(now - receivedAt, 0), 1000) / 1000;
+    return deck.position + dt * (deck.pitch || 1);
+  }
+
+  function clock(seconds) {
+    if (!(seconds >= 0)) seconds = 0;
+    var m = Math.floor(seconds / 60), s = seconds - m * 60;
+    return m + ":" + (s < 10 ? "0" : "") + s.toFixed(1);
+  }
+
+  return { parseRwf: parseRwf, fromBase64: fromBase64, columns: columns, window: window_,
+    extrapolate: extrapolate, clock: clock };
+})();
+
+// ── The page ─────────────────────────────────────────────────────────────
+if (typeof document !== "undefined") (function () {
+  var params = new URLSearchParams(location.search);
+  function param(name, fallback) { var v = params.get(name); return v == null || v === "" ? fallback : v; }
+  function color(v, fallback) { v = param(v, fallback); return /^[0-9a-f]{3,8}$/i.test(v) ? "#" + v : v; }
+
+  var opts = {
+    decks: param("deck", "").split(/[ ,]+/).map(Number).filter(function (n) { return n >= 1 && n <= 6; }),
+    zoom: Math.max(1, Number(param("zoom", 1)) || 1),
+    anchor: Math.min(0.95, Math.max(0.05, Number(param("anchor", 0.5)) || 0.5)),
+    poll: Math.max(30, Number(param("poll", 100)) || 100),
+    color: color("color", "4fb3ff"),
+    playhead: color("playhead", "ffffff"),
+    bg: color("bg", "111111"),
+    played: Math.min(1, Math.max(0, Number(param("dim", 0.45)))),
+    useColors: param("colors", "1") !== "0",
+  };
+  document.documentElement.style.setProperty("--bg", opts.bg);
+  if (param("head", "1") === "0") document.body.classList.add("hide-head");
+  if (param("controls", "1") === "0") document.body.classList.add("hide-bar");
+
+  var zoom = opts.zoom, MAX_ZOOM = 256;
+  var lanesEl = document.getElementById("lanes"), banner = document.getElementById("banner");
+  var lanes = {};          // deck -> lane
+  var waves = {};          // hash -> parsed waveform, or "loading"
+  var state = null, receivedAt = 0, failures = 0;
+
+  function setZoom(z, keepPan) {
+    zoom = Math.min(MAX_ZOOM, Math.max(1, z));
+    document.getElementById("zoomLabel").textContent = zoom <= 1 ? "Fit" : (zoom < 10 ? zoom.toFixed(1) : Math.round(zoom)) + "×";
+    document.body.classList.toggle("zoomed", zoom > 1);
+    if (!keepPan) for (var d in lanes) lanes[d].pan = null;
+  }
+  document.getElementById("in").onclick = function () { setZoom(zoom * 2); };
+  document.getElementById("out").onclick = function () { setZoom(zoom / 2); };
+  document.getElementById("zoomLabel").onclick = function () { setZoom(1); };
+  addEventListener("keydown", function (e) {
+    if (e.key === "+" || e.key === "=") setZoom(zoom * 2);
+    else if (e.key === "-" || e.key === "_") setZoom(zoom / 2);
+    else if (e.key === "0") setZoom(1);
+  });
+  setZoom(zoom);
+
+  function makeLane(n) {
+    var el = document.createElement("div");
+    el.className = "lane";
+    el.innerHTML = '<div class="head"><span class="num"></span><span class="live">LIVE</span>' +
+      '<span class="title"></span><span class="time"></span></div>' +
+      '<div class="wave"><canvas></canvas><div class="note"></div></div><div class="mini"><canvas></canvas></div>';
+    var lane = { deck: n, el: el, pan: null, panUntil: 0,
+      num: el.querySelector(".num"), title: el.querySelector(".title"), time: el.querySelector(".time"),
+      waveEl: el.querySelector(".wave"), canvas: el.querySelector(".wave canvas"), note: el.querySelector(".note"),
+      mini: el.querySelector(".mini canvas"), miniKey: "" };
+    lane.num.textContent = n;
+    attachGestures(lane);
+    return lane;
+  }
+
+  // Wheel or pinch zooms around the pointer; dragging pans for a few
+  // seconds, then the view follows the playhead again. Double-click: fit.
+  function attachGestures(lane) {
+    var w = lane.waveEl, pointers = {}, last = null, pinch = null;
+    function viewAt(clientX) {
+      var rect = w.getBoundingClientRect();
+      return { frac: (clientX - rect.left) / Math.max(rect.width, 1), width: rect.width };
+    }
+    function zoomAround(factor, clientX) {
+      var info = lane.lastView;
+      if (!info) { setZoom(zoom * factor); return; }
+      var v = viewAt(clientX), px = info.start + v.frac * info.span;
+      var before = zoom;
+      setZoom(zoom * factor, true);
+      if (zoom === before) return;
+      if (zoom <= 1) { lane.pan = null; return; }
+      var span = info.length / zoom;
+      lane.pan = px - v.frac * span + span / 2;
+      lane.panUntil = performance.now() + 4000;
+    }
+    w.addEventListener("wheel", function (e) {
+      e.preventDefault();
+      zoomAround(Math.pow(2, -e.deltaY / (e.deltaMode === 1 ? 6 : 200)), e.clientX);
+    }, { passive: false });
+    w.addEventListener("dblclick", function () { setZoom(1); });
+    w.addEventListener("pointerdown", function (e) {
+      w.setPointerCapture(e.pointerId);
+      pointers[e.pointerId] = e.clientX;
+      last = e.clientX;
+      w.classList.add("dragging");
+    });
+    w.addEventListener("pointermove", function (e) {
+      if (!(e.pointerId in pointers)) return;
+      pointers[e.pointerId] = e.clientX;
+      var ids = Object.keys(pointers);
+      if (ids.length >= 2) {
+        var d = Math.abs(pointers[ids[0]] - pointers[ids[1]]);
+        if (pinch) zoomAround(d / Math.max(pinch, 1), (pointers[ids[0]] + pointers[ids[1]]) / 2);
+        pinch = d;
+        return;
+      }
+      var info = lane.lastView;
+      if (info && zoom > 1 && last != null) {
+        var dx = e.clientX - last;
+        lane.pan = (lane.pan != null ? lane.pan : info.start + info.span / 2) - dx / Math.max(viewAt(0).width, 1) * info.span;
+        lane.panUntil = performance.now() + 4000;
+      }
+      last = e.clientX;
+    });
+    function up(e) {
+      delete pointers[e.pointerId];
+      if (Object.keys(pointers).length < 2) pinch = null;
+      if (Object.keys(pointers).length === 0) { last = null; w.classList.remove("dragging"); }
+    }
+    w.addEventListener("pointerup", up);
+    w.addEventListener("pointercancel", up);
+  }
+
+  // The decks in the address (?deck=1,2), or else every deck with a track
+  // among the module's Decks.
+  function shownDecks() {
+    if (opts.decks.length) return opts.decks;
+    var out = [], allowed = CONFIG.decks || [];
+    if (state) state.decks.forEach(function (d) {
+      if (d.title !== "" && (!allowed.length || allowed.indexOf(d.deck) >= 0)) out.push(d.deck);
+    });
+    return out;
+  }
+
+  function layout() {
+    var want = shownDecks(), key = want.join(",");
+    if (key === layout.key) return;
+    layout.key = key;
+    lanesEl.textContent = "";
+    want.forEach(function (n) {
+      if (!lanes[n]) lanes[n] = makeLane(n);
+      lanesEl.appendChild(lanes[n].el);
+    });
+  }
+
+  // waves[hash]: a parsed waveform, "loading", or { retryAt } after an
+  // empty or broken answer.
+  function loadWave(hash) {
+    var w = waves[hash];
+    if (!hash || w === "loading" || (w && w.levels) || (w && performance.now() < w.retryAt)) return;
+    waves[hash] = "loading";
+    var retry = { retryAt: performance.now() + 2000 };
+    fetch("waveform/" + hash, { cache: "no-store" }).then(function (r) { return r.text(); }).then(function (text) {
+      waves[hash] = (text && CLXWave.fromBase64(text.trim())) || retry;
+    }).catch(function () { waves[hash] = retry; });
+  }
+
+  function poll() {
+    fetch("state", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (s) {
+      state = s;
+      receivedAt = performance.now();
+      failures = 0;
+      banner.style.display = "none";
+      layout();
+      s.decks.forEach(function (d) { if (d.waveform) loadWave(d.hash); });
+      if (!shownDecks().length) { banner.textContent = "Waiting for CLX…"; banner.style.display = "block"; }
+    }).catch(function () {
+      if (++failures >= 5) { banner.textContent = "No connection to the CLX module"; banner.style.display = "block"; }
+    }).then(function () { setTimeout(poll, opts.poll); });
+  }
+
+  function size(canvas) {
+    var dpr = window.devicePixelRatio || 1;
+    var w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    return { w: w, h: h, dpr: dpr };
+  }
+
+  function parseColor(c) {
+    var ctx = parseColor.ctx || (parseColor.ctx = document.createElement("canvas").getContext("2d"));
+    ctx.fillStyle = "#000"; ctx.fillStyle = c;
+    var m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(ctx.fillStyle);
+    return m ? [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)] : [79, 179, 255];
+  }
+  var baseRgb = parseColor(opts.color);
+
+  // The waveform into ImageData, one column per device pixel, mirrored
+  // min/max around the centre line.
+  function drawWave(canvas, wave, start, span, dimBefore) {
+    var s = size(canvas), ctx = canvas.getContext("2d");
+    var img = canvas.img;
+    if (!img || img.width !== s.w || img.height !== s.h) {
+      img = canvas.img = ctx.createImageData(s.w, s.h);
+      canvas.px = new Uint32Array(img.data.buffer);
+    }
+    var px = canvas.px;
+    px.fill(0);
+    var cols = CLXWave.columns(wave, start, span, s.w), half = (s.h - 1) / 2;
+    for (var x = 0; x < s.w; x++) {
+      var c = cols[x];
+      if (!c) continue;
+      var rgb = opts.useColors && c.rgb ? c.rgb : baseRgb;
+      var k = (start + (x + 0.5) * span / s.w) < dimBefore ? 1 - opts.played : 1;
+      var value = (255 << 24) | ((rgb[2] * k) << 16) | ((rgb[1] * k) << 8) | (rgb[0] * k);
+      var top = Math.round(half - c.max / 128 * half), bottom = Math.round(half - c.min / 128 * half);
+      if (bottom < top) { var t = top; top = bottom; bottom = t; }
+      top = Math.max(0, top); bottom = Math.min(s.h - 1, bottom);
+      for (var y = top; y <= bottom; y++) px[y * s.w + x] = value;
+    }
+    ctx.putImageData(img, 0, 0);
+    return { ctx: ctx, s: s };
+  }
+
+  function line(ctx, s, x, colorStr, width) {
+    ctx.fillStyle = colorStr;
+    ctx.fillRect(Math.round(x - width * s.dpr / 2), 0, Math.max(1, Math.round(width * s.dpr)), s.h);
+  }
+
+  function frame() {
+    var now = performance.now();
+    if (state) {
+      var byDeck = {};
+      state.decks.forEach(function (d) { byDeck[d.deck] = d; });
+      shownDecks().forEach(function (n) {
+        var lane = lanes[n], d = byDeck[n];
+        if (!lane) return;
+        lane.el.classList.toggle("is-live", state.live === n);
+        if (!d) { lane.note.textContent = "No track"; lane.title.textContent = ""; lane.time.textContent = ""; return; }
+        lane.title.textContent = d.title + (d.artist ? " — " + d.artist : "");
+        var pos = CLXWave.extrapolate(d, receivedAt, now);
+        var wave = waves[d.hash];
+        if (wave && !wave.levels) wave = null;
+        var length = wave ? wave.duration : d.length;
+        lane.time.textContent = CLXWave.clock(pos) + (length > 0 ? "  −" + CLXWave.clock(length - pos) : "");
+        if (!wave) {
+          lane.note.textContent = d.hash ? "Waiting for the waveform…" : "No track";
+          var cs = size(lane.canvas), cx = lane.canvas.getContext("2d");
+          cx.clearRect(0, 0, cs.w, cs.h);
+          if (length > 0) line(cx, cs, pos / length * cs.w, opts.playhead, 2);
+          lane.lastView = null;
+          lane.drawn = "";
+          return;
+        }
+        lane.note.textContent = "";
+        if (lane.pan != null && now > lane.panUntil) lane.pan = null;
+        var head = pos * wave.rate;
+        var view = CLXWave.window(wave.length, zoom, head, opts.anchor, lane.pan);
+        lane.lastView = { start: view.start, span: view.span, length: wave.length };
+        // Redraw only when something on screen moved by a device pixel.
+        var cw = lane.canvas.clientWidth * (window.devicePixelRatio || 1);
+        var key = [d.hash, Math.round(view.start / view.span * cw), Math.round(view.span), cw,
+          lane.canvas.clientHeight, Math.round((head - view.start) / view.span * cw), zoom > 1].join("/");
+        if (key === lane.drawn) return;
+        lane.drawn = key;
+        var r = drawWave(lane.canvas, wave, view.start, view.span, head);
+        line(r.ctx, r.s, (head - view.start) / view.span * r.s.w, opts.playhead, 2);
+        if (zoom > 1) drawMini(lane, wave, view, head);
+      });
+    }
+    requestAnimationFrame(frame);
+  }
+
+  // Zoomed: the whole track underneath, with the visible window marked.
+  function drawMini(lane, wave, view, head) {
+    var s = size(lane.mini), key = wave.length + "/" + s.w + "x" + s.h + "/" + lane.deck;
+    var ctx = lane.mini.getContext("2d");
+    if (lane.miniKey !== key || !lane.miniImage) {
+      drawWave(lane.mini, wave, 0, wave.length, -1);
+      lane.miniImage = ctx.getImageData(0, 0, s.w, s.h);
+      lane.miniKey = key;
+    } else {
+      ctx.putImageData(lane.miniImage, 0, 0);
+    }
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    ctx.fillRect(0, 0, s.w * head / wave.length, s.h);
+    ctx.strokeStyle = "rgba(255,255,255,0.8)";
+    ctx.lineWidth = Math.max(1, s.dpr);
+    ctx.strokeRect(view.start / wave.length * s.w, 0.5, view.span / wave.length * s.w, s.h - 1);
+    line(ctx, s, head / wave.length * s.w, opts.playhead, 1.5);
+  }
+
+  poll();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
+]=] end
+return { version = "0.3.0", msgpack = require("msgpack"), clx = require("clx"),
+    engine = require("engine"), pixera = require("pixera"), waveform = require("waveform"),
+    md5 = require("md5"), web = require("web"), page = require("page") }
 
 end)()
 
@@ -1094,7 +2130,7 @@ self.handlePacket = function(data, ip)
         self.sources[ip] = true
         network:sendTo(self.clx.clx.JOIN_PACKET, ip, 7000)
     end
-    local ok, err = pcall(engine.packet, engine, data)
+    local ok, err = pcall(engine.packet, engine, data, ip)
     if not ok then
         receiveErrors = receiveErrors + 1
         if receiveErrors <= 20 then
@@ -1128,15 +2164,74 @@ self.network:start()
 -- Ask every sender on the network to resend its decks' titles now.
 self.network:send(self.clx.clx.JOIN_PACKET)
 
+-- The waveform web view, answered by Pixera's own HTTP helper as in its
+-- HttpServer module.
+local webPort = settings.webPort
+self.webUrl = nil
+if webPort > 0 then
+    local ok, err = pcall(function()
+        require "pixcProtocolHttp"
+        local page = self.clx.web.page(self.clx.page, { version = self.clx.version, decks = (function()
+            local list = {}
+            for n = 1, 6 do if settings.decks[n] then list[#list + 1] = n end end
+            return list
+        end)() })
+        local web = createPixcNetwork()
+        local http = createPixcProtocolHttp()
+        self.web, self.http = web, http
+        http:setStatusCallbacks(function(...) if settings.verbose then pixc.log(...) end end)
+        http:configureServer()
+        http:create()
+        local webErrors = 0
+        http:setHttpCallback(function(hdl, request)
+            local ok2, err2 = pcall(function()
+                local status, kind, body = self.clx.web.handle(request["method"], request["uri"], self.engine, page,
+                    self.clx.version)
+                local response = http:buildHttpResponse(status, kind, body, true)
+                web:sendOverConnection(web:getSocket(hdl.getHandleInt()), response)
+            end)
+            if not ok2 then
+                webErrors = webErrors + 1
+                if webErrors <= 20 then pixc.log("CLX: web request failed: " .. tostring(err2)) end
+            end
+        end)
+        web:setDestinationFunction(http:getInstance(), "addInputData")
+        web:configureTcpServer(adapter, webPort,
+            function(handle, data) end,
+            function(handle) end,
+            function(handle, closeErr) http:clearQueue(handle) end)
+        web:setStatusCallbacks(
+            function(...) if settings.verbose then pixc.log(...) end end,
+            function(isOpen) self.webOpen = isOpen end,
+            function(count) end)
+        web:start()
+    end)
+    if ok then
+        self.webUrl = "http://" .. ((adapter ~= nil and adapter ~= "" and adapter ~= "0.0.0.0") and adapter or "<this machine>")
+            .. ":" .. webPort .. "/"
+    else
+        pixc.log("CLX: waveform web view not started: " .. tostring(err))
+    end
+end
+
+-- Every 100 ms: the watchdog, and asking senders for waveforms still missing.
 self.watchdogTimer = root.Utils.Timer.setInterval(function()
-    if self.engine ~= nil then self.engine:watchdog() end
+    local engine = self.engine
+    if engine == nil then return end
+    engine:watchdog()
+    for _, r in ipairs(engine.waves:tick(100)) do
+        self.network:sendTo(r.packet, r.ip, self.clx.waveform.REQUEST_PORT)
+        if port ~= self.clx.waveform.REQUEST_PORT then
+            self.network:sendTo(r.packet, r.ip, port)
+        end
+    end
 end, 100)
 self.tickTimer = root.Utils.Timer.setInterval(function()
     if self.engine ~= nil then self.engine:tick() end
 end, 1000)
 
 pixc.log("CLX " .. self.clx.version .. ": listening on port " .. port .. (multicast and (" and " .. self.clx.clx.MULTICAST_GROUP) or "")
-    .. ", mode " .. settings.mode)
+    .. ", mode " .. settings.mode .. (self.webUrl and (", waveforms at " .. self.webUrl) or ""))
 self.isInit = true
 self.lockInit = false
 pixc.report(true)

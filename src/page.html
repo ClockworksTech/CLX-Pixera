@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CLX waveforms</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: #e8e8e8;
+    font: 13px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif; user-select: none; }
+  #lanes { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 4px; padding: 4px;
+    box-sizing: border-box; }
+  .lane { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; background: rgba(255,255,255,0.04);
+    border-radius: 4px; overflow: hidden; }
+  .head { flex: none; display: flex; align-items: baseline; gap: 8px; padding: 3px 8px; white-space: nowrap; }
+  .num { font-weight: 700; color: #fff; min-width: 1em; }
+  .live { display: none; font-size: 10px; font-weight: 700; padding: 0 5px; border-radius: 3px;
+    background: #e0313b; color: #fff; }
+  .lane.is-live .live { display: inline-block; }
+  .title { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; color: #ddd; }
+  .time { font-variant-numeric: tabular-nums; color: #aaa; }
+  .wave { flex: 1 1 0; min-height: 0; position: relative; cursor: grab; touch-action: none; }
+  .wave.dragging { cursor: grabbing; }
+  .mini { flex: none; height: 18%; max-height: 28px; min-height: 10px; position: relative; display: none; }
+  body.zoomed .mini { display: block; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .note { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #888; pointer-events: none; }
+  #bar { position: absolute; bottom: 8px; right: 10px; display: flex; gap: 4px; z-index: 2; opacity: 0.55; }
+  #bar:hover { opacity: 1; }
+  #bar button { font: inherit; color: #eee; background: rgba(40,40,40,0.9); border: 1px solid #555;
+    border-radius: 4px; padding: 1px 8px; cursor: pointer; }
+  #zoomLabel { min-width: 3.5em; }
+  #banner { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); color: #999; display: none; }
+  body.hide-head .head, body.hide-bar #bar { display: none; }
+</style>
+</head>
+<body>
+<div id="lanes"></div>
+<div id="bar">
+  <button id="out" title="Zoom out (-)">&minus;</button>
+  <button id="zoomLabel" title="Whole track (0)">Fit</button>
+  <button id="in" title="Zoom in (+)">+</button>
+</div>
+<div id="banner"></div>
+<script>
+"use strict";
+// CLX for Pixera's waveform view. Served by the module itself; see web.lua.
+var CONFIG = /*@CONFIG@*/;
+
+// ── Waveform data (no DOM: tests/page.js runs this part in node) ─────────
+var CLXWave = (function () {
+  // Parses an .rwf (base64): int32 version, channels, sampleRate,
+  // samplesPerPixel, bits, length; int8 min/max per channel per pixel;
+  // optional "CLRS", int32 count, rgb bytes. Returns null when it isn't one.
+  function parseRwf(bytes) {
+    if (bytes.length < 24) return null;
+    var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    var channels = view.getInt32(4, true), sampleRate = view.getInt32(8, true);
+    var samplesPerPixel = view.getInt32(12, true), bits = view.getInt32(16, true), length = view.getInt32(20, true);
+    if (length <= 0 || channels <= 0 || channels > 64 || bits !== 8 || sampleRate <= 0 || samplesPerPixel <= 0) return null;
+    if (24 + length * channels * 2 > bytes.length) return null;
+    var peaks = new Int8Array(bytes.buffer, bytes.byteOffset + 24, length * channels * 2);
+    var min = new Int8Array(length), max = new Int8Array(length);
+    for (var p = 0; p < length; p++) {
+      var lo = 127, hi = -128;
+      for (var c = 0; c < channels; c++) {
+        var i = (p * channels + c) * 2;
+        if (peaks[i] < lo) lo = peaks[i];
+        if (peaks[i + 1] > hi) hi = peaks[i + 1];
+      }
+      min[p] = lo; max[p] = hi;
+    }
+    var colors = null, marker = 24 + length * channels * 2;
+    if (bytes.length >= marker + 8 && bytes[marker] === 67 && bytes[marker + 1] === 76 &&
+        bytes[marker + 2] === 82 && bytes[marker + 3] === 83) {
+      var count = Math.min(view.getInt32(marker + 4, true), length);
+      if (count > 0 && marker + 8 + count * 3 <= bytes.length) {
+        colors = new Uint8Array(length * 3);
+        colors.set(bytes.subarray(marker + 8, marker + 8 + count * 3));
+      }
+    }
+    return { length: length, rate: sampleRate / samplesPerPixel, duration: length * samplesPerPixel / sampleRate,
+      levels: pyramid(min, max, colors) };
+  }
+
+  function fromBase64(text) {
+    var s = atob(text), bytes = new Uint8Array(s.length);
+    for (var i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i);
+    return parseRwf(bytes);
+  }
+
+  // Level k merges 2^k waveform pixels, so drawing any zoom reads about one
+  // entry per screen column.
+  function pyramid(min, max, colors) {
+    var levels = [{ min: min, max: max, rgb: colors }];
+    while (levels[levels.length - 1].min.length > 1) {
+      var a = levels[levels.length - 1], n = Math.ceil(a.min.length / 2);
+      var b = { min: new Int8Array(n), max: new Int8Array(n), rgb: a.rgb ? new Uint8Array(n * 3) : null };
+      for (var i = 0; i < n; i++) {
+        var j = i * 2, k = Math.min(j + 1, a.min.length - 1);
+        b.min[i] = Math.min(a.min[j], a.min[k]);
+        b.max[i] = Math.max(a.max[j], a.max[k]);
+        if (b.rgb) for (var c = 0; c < 3; c++) b.rgb[i * 3 + c] = (a.rgb[j * 3 + c] + a.rgb[k * 3 + c]) >> 1;
+      }
+      levels.push(b);
+    }
+    return levels;
+  }
+
+  // The columns for `width` screen columns showing waveform pixels
+  // [start, start + span): per column the min, max (-128..127) and colour,
+  // or null where the view is past either end of the track. Each column
+  // reads every level entry it touches, from a level whose entries are at
+  // most half a column wide, so no peak is ever skipped.
+  function columns(wave, start, span, width) {
+    var perColumn = span / width;
+    var level = Math.max(0, Math.min(wave.levels.length - 1, Math.floor(Math.log2(Math.max(perColumn / 2, 1)))));
+    var L = wave.levels[level], scale = 1 << level, n = L.min.length, out = new Array(width);
+    for (var x = 0; x < width; x++) {
+      var a = Math.floor((start + x * perColumn) / scale), b = Math.ceil((start + (x + 1) * perColumn) / scale);
+      if (b <= a) b = a + 1;
+      if (b <= 0 || a >= n) { out[x] = null; continue; }
+      a = Math.max(a, 0); b = Math.min(b, n);
+      var lo = 127, hi = -128, r = 0, g = 0, bl = 0;
+      for (var i = a; i < b; i++) {
+        if (L.min[i] < lo) lo = L.min[i];
+        if (L.max[i] > hi) hi = L.max[i];
+        if (L.rgb) { r += L.rgb[i * 3]; g += L.rgb[i * 3 + 1]; bl += L.rgb[i * 3 + 2]; }
+      }
+      var count = b - a;
+      out[x] = { min: lo, max: hi, rgb: L.rgb ? [r / count | 0, g / count | 0, bl / count | 0] : null };
+    }
+    return out;
+  }
+
+  // Which waveform pixels a lane shows: the whole track at zoom 1; zoomed,
+  // a window that keeps the playhead at `anchor` (0..1 across the view), or
+  // the window the user dragged to.
+  function window_(length, zoom, playheadPx, anchor, panCenter) {
+    if (zoom <= 1) return { start: 0, span: length };
+    var span = length / zoom;
+    var center = panCenter != null ? panCenter : playheadPx + (0.5 - anchor) * span;
+    return { start: center - span / 2, span: span };
+  }
+
+  // The playhead between polls: last reported position, run on at the
+  // reported pitch while playing, for at most a second.
+  function extrapolate(deck, receivedAt, now) {
+    if (!deck.playing) return deck.position;
+    var dt = Math.min(Math.max(now - receivedAt, 0), 1000) / 1000;
+    return deck.position + dt * (deck.pitch || 1);
+  }
+
+  function clock(seconds) {
+    if (!(seconds >= 0)) seconds = 0;
+    var m = Math.floor(seconds / 60), s = seconds - m * 60;
+    return m + ":" + (s < 10 ? "0" : "") + s.toFixed(1);
+  }
+
+  return { parseRwf: parseRwf, fromBase64: fromBase64, columns: columns, window: window_,
+    extrapolate: extrapolate, clock: clock };
+})();
+
+// ── The page ─────────────────────────────────────────────────────────────
+if (typeof document !== "undefined") (function () {
+  var params = new URLSearchParams(location.search);
+  function param(name, fallback) { var v = params.get(name); return v == null || v === "" ? fallback : v; }
+  function color(v, fallback) { v = param(v, fallback); return /^[0-9a-f]{3,8}$/i.test(v) ? "#" + v : v; }
+
+  var opts = {
+    decks: param("deck", "").split(/[ ,]+/).map(Number).filter(function (n) { return n >= 1 && n <= 6; }),
+    zoom: Math.max(1, Number(param("zoom", 1)) || 1),
+    anchor: Math.min(0.95, Math.max(0.05, Number(param("anchor", 0.5)) || 0.5)),
+    poll: Math.max(30, Number(param("poll", 100)) || 100),
+    color: color("color", "4fb3ff"),
+    playhead: color("playhead", "ffffff"),
+    bg: color("bg", "111111"),
+    played: Math.min(1, Math.max(0, Number(param("dim", 0.45)))),
+    useColors: param("colors", "1") !== "0",
+  };
+  document.documentElement.style.setProperty("--bg", opts.bg);
+  if (param("head", "1") === "0") document.body.classList.add("hide-head");
+  if (param("controls", "1") === "0") document.body.classList.add("hide-bar");
+
+  var zoom = opts.zoom, MAX_ZOOM = 256;
+  var lanesEl = document.getElementById("lanes"), banner = document.getElementById("banner");
+  var lanes = {};          // deck -> lane
+  var waves = {};          // hash -> parsed waveform, or "loading"
+  var state = null, receivedAt = 0, failures = 0;
+
+  function setZoom(z, keepPan) {
+    zoom = Math.min(MAX_ZOOM, Math.max(1, z));
+    document.getElementById("zoomLabel").textContent = zoom <= 1 ? "Fit" : (zoom < 10 ? zoom.toFixed(1) : Math.round(zoom)) + "×";
+    document.body.classList.toggle("zoomed", zoom > 1);
+    if (!keepPan) for (var d in lanes) lanes[d].pan = null;
+  }
+  document.getElementById("in").onclick = function () { setZoom(zoom * 2); };
+  document.getElementById("out").onclick = function () { setZoom(zoom / 2); };
+  document.getElementById("zoomLabel").onclick = function () { setZoom(1); };
+  addEventListener("keydown", function (e) {
+    if (e.key === "+" || e.key === "=") setZoom(zoom * 2);
+    else if (e.key === "-" || e.key === "_") setZoom(zoom / 2);
+    else if (e.key === "0") setZoom(1);
+  });
+  setZoom(zoom);
+
+  function makeLane(n) {
+    var el = document.createElement("div");
+    el.className = "lane";
+    el.innerHTML = '<div class="head"><span class="num"></span><span class="live">LIVE</span>' +
+      '<span class="title"></span><span class="time"></span></div>' +
+      '<div class="wave"><canvas></canvas><div class="note"></div></div><div class="mini"><canvas></canvas></div>';
+    var lane = { deck: n, el: el, pan: null, panUntil: 0,
+      num: el.querySelector(".num"), title: el.querySelector(".title"), time: el.querySelector(".time"),
+      waveEl: el.querySelector(".wave"), canvas: el.querySelector(".wave canvas"), note: el.querySelector(".note"),
+      mini: el.querySelector(".mini canvas"), miniKey: "" };
+    lane.num.textContent = n;
+    attachGestures(lane);
+    return lane;
+  }
+
+  // Wheel or pinch zooms around the pointer; dragging pans for a few
+  // seconds, then the view follows the playhead again. Double-click: fit.
+  function attachGestures(lane) {
+    var w = lane.waveEl, pointers = {}, last = null, pinch = null;
+    function viewAt(clientX) {
+      var rect = w.getBoundingClientRect();
+      return { frac: (clientX - rect.left) / Math.max(rect.width, 1), width: rect.width };
+    }
+    function zoomAround(factor, clientX) {
+      var info = lane.lastView;
+      if (!info) { setZoom(zoom * factor); return; }
+      var v = viewAt(clientX), px = info.start + v.frac * info.span;
+      var before = zoom;
+      setZoom(zoom * factor, true);
+      if (zoom === before) return;
+      if (zoom <= 1) { lane.pan = null; return; }
+      var span = info.length / zoom;
+      lane.pan = px - v.frac * span + span / 2;
+      lane.panUntil = performance.now() + 4000;
+    }
+    w.addEventListener("wheel", function (e) {
+      e.preventDefault();
+      zoomAround(Math.pow(2, -e.deltaY / (e.deltaMode === 1 ? 6 : 200)), e.clientX);
+    }, { passive: false });
+    w.addEventListener("dblclick", function () { setZoom(1); });
+    w.addEventListener("pointerdown", function (e) {
+      w.setPointerCapture(e.pointerId);
+      pointers[e.pointerId] = e.clientX;
+      last = e.clientX;
+      w.classList.add("dragging");
+    });
+    w.addEventListener("pointermove", function (e) {
+      if (!(e.pointerId in pointers)) return;
+      pointers[e.pointerId] = e.clientX;
+      var ids = Object.keys(pointers);
+      if (ids.length >= 2) {
+        var d = Math.abs(pointers[ids[0]] - pointers[ids[1]]);
+        if (pinch) zoomAround(d / Math.max(pinch, 1), (pointers[ids[0]] + pointers[ids[1]]) / 2);
+        pinch = d;
+        return;
+      }
+      var info = lane.lastView;
+      if (info && zoom > 1 && last != null) {
+        var dx = e.clientX - last;
+        lane.pan = (lane.pan != null ? lane.pan : info.start + info.span / 2) - dx / Math.max(viewAt(0).width, 1) * info.span;
+        lane.panUntil = performance.now() + 4000;
+      }
+      last = e.clientX;
+    });
+    function up(e) {
+      delete pointers[e.pointerId];
+      if (Object.keys(pointers).length < 2) pinch = null;
+      if (Object.keys(pointers).length === 0) { last = null; w.classList.remove("dragging"); }
+    }
+    w.addEventListener("pointerup", up);
+    w.addEventListener("pointercancel", up);
+  }
+
+  // The decks in the address (?deck=1,2), or else every deck with a track
+  // among the module's Decks.
+  function shownDecks() {
+    if (opts.decks.length) return opts.decks;
+    var out = [], allowed = CONFIG.decks || [];
+    if (state) state.decks.forEach(function (d) {
+      if (d.title !== "" && (!allowed.length || allowed.indexOf(d.deck) >= 0)) out.push(d.deck);
+    });
+    return out;
+  }
+
+  function layout() {
+    var want = shownDecks(), key = want.join(",");
+    if (key === layout.key) return;
+    layout.key = key;
+    lanesEl.textContent = "";
+    want.forEach(function (n) {
+      if (!lanes[n]) lanes[n] = makeLane(n);
+      lanesEl.appendChild(lanes[n].el);
+    });
+  }
+
+  // waves[hash]: a parsed waveform, "loading", or { retryAt } after an
+  // empty or broken answer.
+  function loadWave(hash) {
+    var w = waves[hash];
+    if (!hash || w === "loading" || (w && w.levels) || (w && performance.now() < w.retryAt)) return;
+    waves[hash] = "loading";
+    var retry = { retryAt: performance.now() + 2000 };
+    fetch("waveform/" + hash, { cache: "no-store" }).then(function (r) { return r.text(); }).then(function (text) {
+      waves[hash] = (text && CLXWave.fromBase64(text.trim())) || retry;
+    }).catch(function () { waves[hash] = retry; });
+  }
+
+  function poll() {
+    fetch("state", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (s) {
+      state = s;
+      receivedAt = performance.now();
+      failures = 0;
+      banner.style.display = "none";
+      layout();
+      s.decks.forEach(function (d) { if (d.waveform) loadWave(d.hash); });
+      if (!shownDecks().length) { banner.textContent = "Waiting for CLX…"; banner.style.display = "block"; }
+    }).catch(function () {
+      if (++failures >= 5) { banner.textContent = "No connection to the CLX module"; banner.style.display = "block"; }
+    }).then(function () { setTimeout(poll, opts.poll); });
+  }
+
+  function size(canvas) {
+    var dpr = window.devicePixelRatio || 1;
+    var w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+    return { w: w, h: h, dpr: dpr };
+  }
+
+  function parseColor(c) {
+    var ctx = parseColor.ctx || (parseColor.ctx = document.createElement("canvas").getContext("2d"));
+    ctx.fillStyle = "#000"; ctx.fillStyle = c;
+    var m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(ctx.fillStyle);
+    return m ? [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)] : [79, 179, 255];
+  }
+  var baseRgb = parseColor(opts.color);
+
+  // The waveform into ImageData, one column per device pixel, mirrored
+  // min/max around the centre line.
+  function drawWave(canvas, wave, start, span, dimBefore) {
+    var s = size(canvas), ctx = canvas.getContext("2d");
+    var img = canvas.img;
+    if (!img || img.width !== s.w || img.height !== s.h) {
+      img = canvas.img = ctx.createImageData(s.w, s.h);
+      canvas.px = new Uint32Array(img.data.buffer);
+    }
+    var px = canvas.px;
+    px.fill(0);
+    var cols = CLXWave.columns(wave, start, span, s.w), half = (s.h - 1) / 2;
+    for (var x = 0; x < s.w; x++) {
+      var c = cols[x];
+      if (!c) continue;
+      var rgb = opts.useColors && c.rgb ? c.rgb : baseRgb;
+      var k = (start + (x + 0.5) * span / s.w) < dimBefore ? 1 - opts.played : 1;
+      var value = (255 << 24) | ((rgb[2] * k) << 16) | ((rgb[1] * k) << 8) | (rgb[0] * k);
+      var top = Math.round(half - c.max / 128 * half), bottom = Math.round(half - c.min / 128 * half);
+      if (bottom < top) { var t = top; top = bottom; bottom = t; }
+      top = Math.max(0, top); bottom = Math.min(s.h - 1, bottom);
+      for (var y = top; y <= bottom; y++) px[y * s.w + x] = value;
+    }
+    ctx.putImageData(img, 0, 0);
+    return { ctx: ctx, s: s };
+  }
+
+  function line(ctx, s, x, colorStr, width) {
+    ctx.fillStyle = colorStr;
+    ctx.fillRect(Math.round(x - width * s.dpr / 2), 0, Math.max(1, Math.round(width * s.dpr)), s.h);
+  }
+
+  function frame() {
+    var now = performance.now();
+    if (state) {
+      var byDeck = {};
+      state.decks.forEach(function (d) { byDeck[d.deck] = d; });
+      shownDecks().forEach(function (n) {
+        var lane = lanes[n], d = byDeck[n];
+        if (!lane) return;
+        lane.el.classList.toggle("is-live", state.live === n);
+        if (!d) { lane.note.textContent = "No track"; lane.title.textContent = ""; lane.time.textContent = ""; return; }
+        lane.title.textContent = d.title + (d.artist ? " — " + d.artist : "");
+        var pos = CLXWave.extrapolate(d, receivedAt, now);
+        var wave = waves[d.hash];
+        if (wave && !wave.levels) wave = null;
+        var length = wave ? wave.duration : d.length;
+        lane.time.textContent = CLXWave.clock(pos) + (length > 0 ? "  −" + CLXWave.clock(length - pos) : "");
+        if (!wave) {
+          lane.note.textContent = d.hash ? "Waiting for the waveform…" : "No track";
+          var cs = size(lane.canvas), cx = lane.canvas.getContext("2d");
+          cx.clearRect(0, 0, cs.w, cs.h);
+          if (length > 0) line(cx, cs, pos / length * cs.w, opts.playhead, 2);
+          lane.lastView = null;
+          lane.drawn = "";
+          return;
+        }
+        lane.note.textContent = "";
+        if (lane.pan != null && now > lane.panUntil) lane.pan = null;
+        var head = pos * wave.rate;
+        var view = CLXWave.window(wave.length, zoom, head, opts.anchor, lane.pan);
+        lane.lastView = { start: view.start, span: view.span, length: wave.length };
+        // Redraw only when something on screen moved by a device pixel.
+        var cw = lane.canvas.clientWidth * (window.devicePixelRatio || 1);
+        var key = [d.hash, Math.round(view.start / view.span * cw), Math.round(view.span), cw,
+          lane.canvas.clientHeight, Math.round((head - view.start) / view.span * cw), zoom > 1].join("/");
+        if (key === lane.drawn) return;
+        lane.drawn = key;
+        var r = drawWave(lane.canvas, wave, view.start, view.span, head);
+        line(r.ctx, r.s, (head - view.start) / view.span * r.s.w, opts.playhead, 2);
+        if (zoom > 1) drawMini(lane, wave, view, head);
+      });
+    }
+    requestAnimationFrame(frame);
+  }
+
+  // Zoomed: the whole track underneath, with the visible window marked.
+  function drawMini(lane, wave, view, head) {
+    var s = size(lane.mini), key = wave.length + "/" + s.w + "x" + s.h + "/" + lane.deck;
+    var ctx = lane.mini.getContext("2d");
+    if (lane.miniKey !== key || !lane.miniImage) {
+      drawWave(lane.mini, wave, 0, wave.length, -1);
+      lane.miniImage = ctx.getImageData(0, 0, s.w, s.h);
+      lane.miniKey = key;
+    } else {
+      ctx.putImageData(lane.miniImage, 0, 0);
+    }
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    ctx.fillRect(0, 0, s.w * head / wave.length, s.h);
+    ctx.strokeStyle = "rgba(255,255,255,0.8)";
+    ctx.lineWidth = Math.max(1, s.dpr);
+    ctx.strokeRect(view.start / wave.length * s.w, 0.5, view.span / wave.length * s.w, s.h - 1);
+    line(ctx, s, head / wave.length * s.w, opts.playhead, 1.5);
+  }
+
+  poll();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

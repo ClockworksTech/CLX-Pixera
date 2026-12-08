@@ -1,8 +1,9 @@
 -- CLX packet decoding: the first byte says what the packet is, the rest is a
--- MessagePack map. Only what driving timelines needs is decoded; everything
--- else (waveforms, beat grids, cues, events) is recognised and skipped.
+-- MessagePack map. Only what driving timelines and the waveform view need is
+-- decoded; everything else (beat grids, cues, events) is recognised and skipped.
 
 local msgpack = require("msgpack")
+local waveform = require("waveform")
 
 local M = {}
 
@@ -12,6 +13,8 @@ M.META = 0x02
 M.EVENT = 0x04
 M.DATA = 0x05
 M.JOIN = 0x09
+
+M.WAVEFORM = "waveform"
 
 -- Senders with multicast on mirror every packet here; the Viewer sends its
 -- leader packets only here.
@@ -30,7 +33,8 @@ local function text(v)
 end
 
 -- Decodes one UDP payload. Returns a table with a `kind` field
--- ("deck", "meta", "leader", "control") or nil, reason for anything not used.
+-- ("deck", "meta", "leader", "control", "fragment") or nil, reason for
+-- anything not used.
 function M.decode(payload)
     if type(payload) ~= "string" or #payload < 2 then
         return nil, "empty"
@@ -63,12 +67,27 @@ function M.decode(payload)
         return { kind = "control", appState = text(p.AppState) }
     elseif kind == M.DATA then
         -- A ClxDataPacket envelope. Leader packets are one fragment whose Data
-        -- is the msgpack ClxLeaderDataPacket; anything else (waveforms, beat
-        -- grids, cues) is fragmented binary this module doesn't use.
+        -- is the msgpack ClxLeaderDataPacket. Waveforms come as fragments the
+        -- waveform store rebuilds; beat grids and cues aren't used.
         local p, err = msgpack.decode(payload, 2)
         if type(p) ~= "table" then return nil, err or "data: not a map" end
-        if p.Type ~= "leader" or type(p.Data) ~= "string" then
+        if type(p.Type) ~= "string" or type(p.Data) ~= "string" then
             return nil, "data: " .. tostring(p.Type)
+        end
+        if p.Type == M.WAVEFORM then
+            -- One fragment of a waveform transfer (see waveform.lua).
+            return {
+                kind = "fragment",
+                type = p.Type,
+                hash = waveform.bytes(p.Hash) or "",
+                total = math.tointeger(p.Total) or 0,
+                order = math.tointeger(p.Order) or 0,
+                totalPackets = math.tointeger(p.TotalPackets) or 0,
+                data = p.Data,
+            }
+        end
+        if p.Type ~= "leader" then
+            return nil, "data: " .. p.Type
         end
         local l, lerr = msgpack.decode(p.Data, 1)
         if type(l) ~= "table" then return nil, lerr or "leader: not a map" end

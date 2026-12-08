@@ -1,6 +1,7 @@
 -- init: start receiving CLX with the module's current properties.
 -- Opens the CLX port itself (no Udp module needed), joins the CLX multicast
--- group, and starts the watchdog and timecode timers.
+-- group, starts the watchdog and timecode timers, and serves the waveform
+-- web view on the Web Port.
 if self.lockInit then
     return
 end
@@ -40,7 +41,7 @@ self.handlePacket = function(data, ip)
         self.sources[ip] = true
         network:sendTo(self.clx.clx.JOIN_PACKET, ip, 7000)
     end
-    local ok, err = pcall(engine.packet, engine, data)
+    local ok, err = pcall(engine.packet, engine, data, ip)
     if not ok then
         receiveErrors = receiveErrors + 1
         if receiveErrors <= 20 then
@@ -74,15 +75,74 @@ self.network:start()
 -- Ask every sender on the network to resend its decks' titles now.
 self.network:send(self.clx.clx.JOIN_PACKET)
 
+-- The waveform web view, answered by Pixera's own HTTP helper as in its
+-- HttpServer module.
+local webPort = settings.webPort
+self.webUrl = nil
+if webPort > 0 then
+    local ok, err = pcall(function()
+        require "pixcProtocolHttp"
+        local page = self.clx.web.page(self.clx.page, { version = self.clx.version, decks = (function()
+            local list = {}
+            for n = 1, 6 do if settings.decks[n] then list[#list + 1] = n end end
+            return list
+        end)() })
+        local web = createPixcNetwork()
+        local http = createPixcProtocolHttp()
+        self.web, self.http = web, http
+        http:setStatusCallbacks(function(...) if settings.verbose then pixc.log(...) end end)
+        http:configureServer()
+        http:create()
+        local webErrors = 0
+        http:setHttpCallback(function(hdl, request)
+            local ok2, err2 = pcall(function()
+                local status, kind, body = self.clx.web.handle(request["method"], request["uri"], self.engine, page,
+                    self.clx.version)
+                local response = http:buildHttpResponse(status, kind, body, true)
+                web:sendOverConnection(web:getSocket(hdl.getHandleInt()), response)
+            end)
+            if not ok2 then
+                webErrors = webErrors + 1
+                if webErrors <= 20 then pixc.log("CLX: web request failed: " .. tostring(err2)) end
+            end
+        end)
+        web:setDestinationFunction(http:getInstance(), "addInputData")
+        web:configureTcpServer(adapter, webPort,
+            function(handle, data) end,
+            function(handle) end,
+            function(handle, closeErr) http:clearQueue(handle) end)
+        web:setStatusCallbacks(
+            function(...) if settings.verbose then pixc.log(...) end end,
+            function(isOpen) self.webOpen = isOpen end,
+            function(count) end)
+        web:start()
+    end)
+    if ok then
+        self.webUrl = "http://" .. ((adapter ~= nil and adapter ~= "" and adapter ~= "0.0.0.0") and adapter or "<this machine>")
+            .. ":" .. webPort .. "/"
+    else
+        pixc.log("CLX: waveform web view not started: " .. tostring(err))
+    end
+end
+
+-- Every 100 ms: the watchdog, and asking senders for waveforms still missing.
 self.watchdogTimer = root.Utils.Timer.setInterval(function()
-    if self.engine ~= nil then self.engine:watchdog() end
+    local engine = self.engine
+    if engine == nil then return end
+    engine:watchdog()
+    for _, r in ipairs(engine.waves:tick(100)) do
+        self.network:sendTo(r.packet, r.ip, self.clx.waveform.REQUEST_PORT)
+        if port ~= self.clx.waveform.REQUEST_PORT then
+            self.network:sendTo(r.packet, r.ip, port)
+        end
+    end
 end, 100)
 self.tickTimer = root.Utils.Timer.setInterval(function()
     if self.engine ~= nil then self.engine:tick() end
 end, 1000)
 
 pixc.log("CLX " .. self.clx.version .. ": listening on port " .. port .. (multicast and (" and " .. self.clx.clx.MULTICAST_GROUP) or "")
-    .. ", mode " .. settings.mode)
+    .. ", mode " .. settings.mode .. (self.webUrl and (", waveforms at " .. self.webUrl) or ""))
 self.isInit = true
 self.lockInit = false
 pixc.report(true)
